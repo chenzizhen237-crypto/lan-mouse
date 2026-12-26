@@ -327,9 +327,10 @@ impl Gate {
             return Poll::Ready(Some(Ok((pos, CaptureEvent::Crossed))));
         }
         loop {
-            match consumer.rx.poll_recv(cx) {
+            match consumer.poll_recv(cx) {
                 Poll::Ready(Some(q)) if q.generation <= self.stale.load(SeqCst) => continue,
-                Poll::Ready(Some(q)) => {
+                Poll::Ready(Some(mut q)) => {
+                    consumer.coalesce(&mut q);
                     self.delivered.fetch_max(q.generation, SeqCst);
                     consumer.captured_at = q.captured_at;
                     return Poll::Ready(Some(Ok((q.pos, q.event))));
@@ -344,6 +345,8 @@ impl Gate {
 /// receiving half of the event queue
 pub(crate) struct Consumer {
     rx: Receiver<Queued>,
+    /// already taken from the queue
+    next: Option<Queued>,
     /// when the last event was captured, see [`Gate::measure`]
     pub(crate) captured_at: Option<Instant>,
 }
@@ -352,7 +355,39 @@ impl Consumer {
     pub(crate) fn new(rx: Receiver<Queued>) -> Self {
         Self {
             rx,
+            next: None,
             captured_at: None,
+        }
+    }
+
+    fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<Queued>> {
+        match self.next.take() {
+            Some(queued) => Poll::Ready(Some(queued)),
+            None => self.rx.poll_recv(cx),
+        }
+    }
+
+    /// Add all motion directly following in the queue. It never waits for more,
+    /// so this only happens if the consumer was busy in the meantime.
+    fn coalesce(&mut self, queued: &mut Queued) {
+        let CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { dx, dy, .. })) =
+            &mut queued.event
+        else {
+            return;
+        };
+        while let Ok(next) = self.rx.try_recv() {
+            match next.event {
+                CaptureEvent::Input(Event::Pointer(PointerEvent::Motion {
+                    dx: x, dy: y, ..
+                })) if next.generation == queued.generation => {
+                    *dx += x;
+                    *dy += y;
+                }
+                _ => {
+                    self.next = Some(next);
+                    break;
+                }
+            }
         }
     }
 }
@@ -690,6 +725,48 @@ mod tests {
         assert_eq!(f.poll(), ready(CaptureEvent::Begin));
         f.send(generation, motion(1.0, 1.0));
         assert_eq!(f.poll(), ready(motion(5.0, 7.0)));
+    }
+
+    #[test]
+    fn queued_motion_is_coalesced_in_order() {
+        let mut f = Fixture::new(16);
+        f.gate.renew(0);
+        let generation = f.grab(1);
+        for event in [
+            motion(1.5, 0.0),
+            motion(2.0, -0.25),
+            key(30, 1),
+            motion(1.0, 1.0),
+            motion(0.5, 1.0),
+            key(30, 0),
+        ] {
+            f.send(generation, event);
+        }
+        assert_eq!(f.poll(), ready(CaptureEvent::Begin));
+        assert_eq!(f.poll(), ready(motion(3.5, -0.25)));
+        assert_eq!(f.poll(), ready(key(30, 1)));
+        assert_eq!(f.poll(), ready(motion(1.5, 2.0)));
+        assert_eq!(f.poll(), ready(key(30, 0)));
+        assert_eq!(f.poll(), Poll::Pending);
+    }
+
+    #[test]
+    fn motion_is_not_coalesced_with_the_next_capture() {
+        let mut f = Fixture::new(16);
+        f.gate.renew(0);
+        let old = f.grab(1);
+        assert_eq!(f.poll(), ready(CaptureEvent::Begin));
+        f.send(old, motion(1.0, 0.0));
+        f.send(old, motion(1.0, 0.0));
+        f.send(old, key(30, 1));
+        // the key is already taken from the queue when the capture ends
+        assert_eq!(f.poll(), ready(motion(2.0, 0.0)));
+        f.gate.release();
+        let new = f.grab(2);
+        f.send(new, motion(4.0, 0.0));
+        assert_eq!(f.poll(), ready(CaptureEvent::Released));
+        assert_eq!(f.poll(), ready(CaptureEvent::Begin));
+        assert_eq!(f.poll(), ready(motion(4.0, 0.0)));
     }
 
     #[test]

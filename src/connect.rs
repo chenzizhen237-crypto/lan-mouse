@@ -3,6 +3,7 @@ use crate::config::local_commit;
 use crate::crypto;
 use crate::edges::Link;
 use crate::latency;
+use crate::service_type;
 use lan_mouse_ipc::{ClientHandle, DEFAULT_PORT};
 use lan_mouse_proto::{Capabilities, MAX_MESSAGE_SIZE, Message, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
@@ -123,6 +124,7 @@ pub(crate) async fn connect(
             .await
             .map_err(|e| (addr, e.into()))?,
     );
+    service_type::request_low_latency(&conn);
     conn.connect(addr).await.map_err(|e| (addr, e.into()))?;
     // Certificates are self-signed, so instead of verifying a chain, only peers
     // with an authorized fingerprint are accepted. The handshake fails before

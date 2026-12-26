@@ -16,9 +16,11 @@ mod latency;
 mod listen;
 #[cfg(windows)]
 pub mod logging;
+mod pacer;
 mod peer_health;
 mod recovery;
 pub mod service;
+mod service_type;
 #[cfg(unix)]
 pub mod signals;
 #[cfg(target_os = "macos")]

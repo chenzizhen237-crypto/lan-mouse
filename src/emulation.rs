@@ -1,10 +1,11 @@
 use crate::config::local_commit;
 use crate::latency::{self, Arrivals, Stage};
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
+use crate::pacer::{Pacer, Timing};
 use crate::peer_health::{PeerSilence, SilenceAction};
 use futures::StreamExt;
 use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError, WindowIdentifier};
-use input_event::Event;
+use input_event::{Event, PointerEvent};
 use lan_mouse_proto::{Capabilities, Message, Position, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
@@ -210,7 +211,11 @@ impl ListenTask {
                     // reenable emulation
                     EmulationRequest::Reenable => self.emulation_proxy.reenable(),
                     // notify the other end that we hit a barrier (should release capture)
-                    EmulationRequest::Release(addr) => self.listener.reply(addr, ProtoEvent::Leave(0)).await,
+                    EmulationRequest::Release(addr) => {
+                        // the pointer has arrived, it must not go on from here
+                        self.emulation_proxy.flush(addr);
+                        self.listener.reply(addr, ProtoEvent::Leave(0)).await
+                    }
                     EmulationRequest::ChangePort(port) => {
                         self.listener.request_port_change(port);
                         let result = self.listener.port_changed().await;
@@ -253,10 +258,15 @@ impl ListenTask {
         let now = Instant::now();
         let peer = self.peers.entry(addr).or_insert_with(|| Peer::new(now));
         peer.silence.heard(now);
+        let mut timing = Timing {
+            sent: None,
+            received,
+        };
         let event = match message {
             Message::Event(event) => event,
             Message::Timed { sent, event } => {
                 peer.arrivals.record(sent, received);
+                timing.sent = Some(sent);
                 event
             }
             // Peer's version handshake reply (or proactive Hello from an older
@@ -273,6 +283,7 @@ impl ListenTask {
                 let fingerprint = self.listener.get_certificate_fingerprint(addr).await;
                 if let Some(fingerprint) = fingerprint {
                     log::info!("releasing capture: {addr} entered this device");
+                    self.emulation_proxy.flush(addr);
                     self.event_tx
                         .send(EmulationEvent::ReleaseNotify)
                         .expect("channel closed");
@@ -290,7 +301,7 @@ impl ListenTask {
                 self.emulation_proxy.remove(addr);
                 self.listener.reply(addr, ProtoEvent::Ack(0)).await;
             }
-            ProtoEvent::Input(event) => self.emulation_proxy.consume(event, addr, received),
+            ProtoEvent::Input(event) => self.emulation_proxy.consume(event, addr, timing),
             ProtoEvent::Ping => {
                 if peer.hello_retries > 0 {
                     peer.hello_retries -= 1;
@@ -319,8 +330,9 @@ pub(crate) struct EmulationProxy {
 }
 
 enum ProxyRequest {
-    /// and when it was received, if there are statistics
-    Input(Event, SocketAddr, Option<Instant>),
+    Input(Event, SocketAddr, Timing),
+    /// do not hold back any motion of this peer
+    Flush(SocketAddr),
     Remove(SocketAddr),
     Terminate,
     Reenable,
@@ -379,13 +391,19 @@ impl EmulationProxy {
         event
     }
 
-    fn consume(&self, event: Event, addr: SocketAddr, received: Option<Instant>) {
+    fn consume(&self, event: Event, addr: SocketAddr, timing: Timing) {
         // ignore events if emulation is currently disabled
         if self.emulation_active.get() {
             self.request_tx
-                .send(ProxyRequest::Input(event, addr, received))
+                .send(ProxyRequest::Input(event, addr, timing))
                 .expect("channel closed");
         }
+    }
+
+    fn flush(&self, addr: SocketAddr) {
+        self.request_tx
+            .send(ProxyRequest::Flush(addr))
+            .expect("channel closed");
     }
 
     fn remove(&self, addr: SocketAddr) {
@@ -442,8 +460,10 @@ impl EmulationTask {
                 match self.request_rx.recv().await.expect("channel closed") {
                     ProxyRequest::Reenable => break,
                     ProxyRequest::Terminate => return,
-                    ProxyRequest::Input(..) => { /* emulation inactive => ignore */ }
-                    ProxyRequest::Remove(..) => { /* emulation inactive => ignore */ }
+                    // emulation inactive => ignore
+                    ProxyRequest::Input(..)
+                    | ProxyRequest::Flush(..)
+                    | ProxyRequest::Remove(..) => {}
                 }
             }
         }
@@ -493,10 +513,21 @@ impl EmulationTask {
         &mut self,
         emulation: &mut InputEmulation,
     ) -> Result<(), InputEmulationError> {
+        // Only one peer is paced at a time, usually there is no other. This is
+        // dropped with the session, so nothing is played after the end of it.
+        let mut paced: Option<(EmulationHandle, Pacer)> = None;
+        let mut events = vec![];
         loop {
+            let due = paced.as_ref().and_then(|(_, pacer)| pacer.due());
             tokio::select! {
+                _ = sleep_until(due) => {
+                    if let Some((handle, pacer)) = &mut paced {
+                        pacer.play(Instant::now(), &mut events);
+                        self.emulate(emulation, &mut events, *handle, pacer).await?;
+                    }
+                }
                 e = self.request_rx.recv() => match e.expect("channel closed") {
-                    ProxyRequest::Input(event, addr, received) => {
+                    ProxyRequest::Input(event, addr, timing) => {
                         let handle = match self.handles.get(&addr) {
                             Some(&handle) => handle,
                             None => {
@@ -507,16 +538,28 @@ impl EmulationTask {
                                 handle
                             }
                         };
-                        latency::record(Stage::ReceiveToEmulate, received);
-                        let start = Instant::now();
-                        self.busy_since.set(Some(start));
-                        let result = emulation.consume(event, handle).await;
-                        self.busy_since.set(None);
-                        latency::record(Stage::Emulate, received.map(|_| start));
-                        result?;
+                        if let Some((previous, pacer)) = paced.as_mut().filter(|p| p.0 != handle) {
+                            pacer.flush(Instant::now(), &mut events);
+                            self.emulate(emulation, &mut events, *previous, pacer).await?;
+                            paced = None;
+                        }
+                        let (_, pacer) = paced.get_or_insert_with(|| (handle, Pacer::default()));
+                        pacer.push(event, timing, Instant::now(), &mut events);
+                        if !matches!(event, Event::Pointer(PointerEvent::Motion { .. })) {
+                            latency::record(Stage::ReceiveToEmulate, timing.received);
+                        }
+                        self.emulate(emulation, &mut events, handle, pacer).await?;
                     },
-                    ProxyRequest::Remove(addr) => {
-                        if let Some(handle) = self.handles.remove(&addr) {
+                    request @ (ProxyRequest::Flush(addr) | ProxyRequest::Remove(addr)) => {
+                        let Some(&handle) = self.handles.get(&addr) else {
+                            continue;
+                        };
+                        if let Some((_, pacer)) = paced.as_mut().filter(|p| p.0 == handle) {
+                            pacer.flush(Instant::now(), &mut events);
+                            self.emulate(emulation, &mut events, handle, pacer).await?;
+                        }
+                        if matches!(request, ProxyRequest::Remove(_)) {
+                            self.handles.remove(&addr);
                             emulation.destroy(handle).await;
                         }
                     }
@@ -525,6 +568,36 @@ impl EmulationTask {
                 },
             }
         }
+    }
+
+    /// Emulate `events`, which came from `pacer`.
+    async fn emulate(
+        &self,
+        emulation: &mut InputEmulation,
+        events: &mut Vec<Event>,
+        handle: EmulationHandle,
+        pacer: &mut Pacer,
+    ) -> Result<(), InputEmulationError> {
+        while let Some(received) = pacer.completed() {
+            latency::record(Stage::ReceiveToEmulate, Some(received));
+        }
+        for event in events.drain(..) {
+            self.busy_since.set(Some(Instant::now()));
+            let start = latency::start();
+            let result = emulation.consume(event, handle).await;
+            latency::record(Stage::Emulate, start);
+            self.busy_since.set(None);
+            result?;
+        }
+        Ok(())
+    }
+}
+
+/// never if there is nothing to wait for
+async fn sleep_until(due: Option<Instant>) {
+    match due {
+        Some(due) => tokio::time::sleep_until(due.into()).await,
+        None => std::future::pending().await,
     }
 }
 
@@ -541,7 +614,7 @@ async fn wait_for_termination(rx: &mut Receiver<ProxyRequest>) {
     loop {
         match rx.recv().await.expect("channel closed") {
             ProxyRequest::Terminate => return,
-            ProxyRequest::Input(..) => continue,
+            ProxyRequest::Input(..) | ProxyRequest::Flush(_) => continue,
             ProxyRequest::Remove(_) => continue,
             ProxyRequest::Reenable => continue,
         }
