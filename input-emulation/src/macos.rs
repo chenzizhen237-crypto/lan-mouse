@@ -1,16 +1,17 @@
 use crate::scroll_accumulator::Scroll120Accumulator;
 
-use super::{Emulation, EmulationHandle, error::EmulationError};
+use super::{
+    Emulation, EmulationHandle,
+    cursor::{CursorTracker, Display, Point, Screen},
+    error::EmulationError,
+};
 use async_trait::async_trait;
 use bitflags::bitflags;
 use core_foundation::{base::TCFType, string::CFString};
 use core_foundation_sys::preferences::{
     CFPreferencesGetAppBooleanValue, kCFPreferencesAnyApplication,
 };
-use core_graphics::base::CGFloat;
-use core_graphics::display::{
-    CGDirectDisplayID, CGDisplay, CGDisplayBounds, CGGetDisplaysWithRect, CGPoint, CGRect, CGSize,
-};
+use core_graphics::display::{CGDisplay, CGPoint};
 use core_graphics::event::{
     CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGKeyCode, CGMouseButton, EventField,
     ScrollEventUnit,
@@ -40,6 +41,7 @@ const LINES_PER_STEP: i32 = 3;
 pub(crate) struct MacOSEmulation {
     /// global event source for all events
     event_source: CGEventSource,
+    cursor: CursorTracker,
     /// task handle for key repeats
     repeat_task: Option<JoinHandle<()>>,
     /// current state of the mouse buttons (tracked by evdev button code)
@@ -88,6 +90,28 @@ fn natural_scroll_enabled(key: &CFString) -> bool {
 
 unsafe impl Send for MacOSEmulation {}
 
+struct MacScreen<'a>(&'a CGEventSource);
+
+impl Screen for MacScreen<'_> {
+    fn cursor(&self) -> Option<Point> {
+        let event = CGEvent::new(self.0.clone()).ok()?;
+        let CGPoint { x, y } = event.location();
+        Some(Point { x, y })
+    }
+
+    fn displays(&self) -> Option<Vec<Display>> {
+        let ids = CGDisplay::active_displays()
+            .inspect_err(|e| log::warn!("error getting active displays: {e}"))
+            .ok()?;
+        let displays = ids.into_iter().filter_map(|id| {
+            let bounds = CGDisplay::new(id).bounds();
+            let (origin, size) = (bounds.origin, bounds.size);
+            Display::new(origin.x, origin.y, size.width, size.height)
+        });
+        Some(displays.collect())
+    }
+}
+
 impl MacOSEmulation {
     pub(crate) fn new() -> Result<Self, MacOSEmulationCreationError> {
         request_macos_emulation_permissions()?;
@@ -96,6 +120,7 @@ impl MacOSEmulation {
             .map_err(|_| MacOSEmulationCreationError::EventSourceCreation)?;
         Ok(Self {
             event_source,
+            cursor: CursorTracker::default(),
             pressed_buttons: HashSet::new(),
             previous_button: None,
             previous_button_click: None,
@@ -106,11 +131,6 @@ impl MacOSEmulation {
             natural_scroll_key: CFString::new("com.apple.swipescrolldirection"),
             scroll_accumulator: Scroll120Accumulator::new(120 / LINES_PER_STEP),
         })
-    }
-
-    fn get_mouse_location(&self) -> Option<CGPoint> {
-        let event: CGEvent = CGEvent::new(self.event_source.clone()).ok()?;
-        Some(event.location())
     }
 
     async fn spawn_repeat_task(&mut self, key: u16) {
@@ -326,153 +346,6 @@ fn modifier_flags_changed_flags(depressed: XMods) -> CGEventFlags {
     CGEventFlags::from_bits_retain(flags.bits() | device_bits)
 }
 
-fn get_display_at_point(x: CGFloat, y: CGFloat) -> Option<CGDirectDisplayID> {
-    let mut displays: [CGDirectDisplayID; 16] = [0; 16];
-    let mut display_count: u32 = 0;
-    let rect = CGRect::new(&CGPoint::new(x, y), &CGSize::new(0.0, 0.0));
-
-    let error = unsafe {
-        CGGetDisplaysWithRect(
-            rect,
-            1,
-            displays.as_mut_ptr(),
-            &mut display_count as *mut u32,
-        )
-    };
-
-    if error != 0 {
-        log::warn!("error getting displays at point ({x}, {y}): {error}");
-        return Option::None;
-    }
-
-    if display_count == 0 {
-        log::debug!("no displays found at point ({x}, {y})");
-        return Option::None;
-    }
-
-    displays.first().copied()
-}
-
-fn get_display_bounds(display: CGDirectDisplayID) -> (CGFloat, CGFloat, CGFloat, CGFloat) {
-    unsafe {
-        let bounds = CGDisplayBounds(display);
-        let min_x = bounds.origin.x;
-        let max_x = bounds.origin.x + bounds.size.width;
-        let min_y = bounds.origin.y;
-        let max_y = bounds.origin.y + bounds.size.height;
-        (min_x as f64, min_y as f64, max_x as f64, max_y as f64)
-    }
-}
-
-/// `CGDisplayBounds` returns an empty rect for displays that no longer exist.
-fn is_empty((min_x, min_y, max_x, max_y): (CGFloat, CGFloat, CGFloat, CGFloat)) -> bool {
-    max_x <= min_x || max_y <= min_y
-}
-
-/// Returns the active display closest to the given point.
-/// Used when the cursor is not on any display, which can happen
-/// after the display configuration changed (e.g. a display was removed).
-fn get_nearest_display(x: CGFloat, y: CGFloat) -> Option<CGDirectDisplayID> {
-    let displays = match CGDisplay::active_displays() {
-        Ok(displays) => displays,
-        Err(error) => {
-            log::warn!("error getting active displays: {error}");
-            return None;
-        }
-    };
-    nearest_display(
-        x,
-        y,
-        displays
-            .into_iter()
-            .map(|display| (display, get_display_bounds(display)))
-            .filter(|(_, bounds)| !is_empty(*bounds)),
-    )
-}
-
-/// Returns the display whose bounds `(min_x, min_y, max_x, max_y)` are closest
-/// to the given point. `max_x` / `max_y` are exclusive.
-fn nearest_display(
-    x: CGFloat,
-    y: CGFloat,
-    displays: impl IntoIterator<Item = (CGDirectDisplayID, (CGFloat, CGFloat, CGFloat, CGFloat))>,
-) -> Option<CGDirectDisplayID> {
-    let distance_sq = |(min_x, min_y, max_x, max_y): (CGFloat, CGFloat, CGFloat, CGFloat)| {
-        let dx: CGFloat = (min_x - x).max(x - (max_x - 1.)).max(0.);
-        let dy: CGFloat = (min_y - y).max(y - (max_y - 1.)).max(0.);
-        dx * dx + dy * dy
-    };
-    displays
-        .into_iter()
-        .min_by(|(_, a), (_, b)| distance_sq(*a).total_cmp(&distance_sq(*b)))
-        .map(|(display, _)| display)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn clamp_point_to_bounds(
-    current_x: CGFloat,
-    current_y: CGFloat,
-    new_x: CGFloat,
-    new_y: CGFloat,
-    min_x: CGFloat,
-    min_y: CGFloat,
-    max_x: CGFloat,
-    max_y: CGFloat,
-) -> (CGFloat, CGFloat) {
-    let hi_x = max_x - 1.;
-    let hi_y = max_y - 1.;
-    // When a display disconnects or switches inputs mid-session, CoreGraphics can briefly
-    // report 0x0 bounds (min = 0.0, max = 0.0 -> max - 1.0 = -1.0), which panics f64::clamp.
-    if !min_x.is_finite()
-        || !hi_x.is_finite()
-        || !min_y.is_finite()
-        || !hi_y.is_finite()
-        || hi_x < min_x
-        || hi_y < min_y
-    {
-        log::warn!(
-            "ignoring invalid display bounds ({min_x}, {min_y})..({max_x}, {max_y}) while clamping"
-        );
-        return (current_x, current_y);
-    }
-
-    (new_x.clamp(min_x, hi_x), new_y.clamp(min_y, hi_y))
-}
-
-fn clamp_to_screen_space(
-    current_x: CGFloat,
-    current_y: CGFloat,
-    dx: CGFloat,
-    dy: CGFloat,
-) -> (CGFloat, CGFloat) {
-    // Check which display the mouse is currently on
-    // Determine what the location of the mouse would be after applying the move
-    // Get the display at the new location
-    // If the point is not on a display
-    //   Clamp the mouse to the current display
-    // Else If the point is on a display
-    //   Clamp the mouse to the new display
-    let current_display = match get_display_at_point(current_x, current_y)
-        .or_else(|| get_nearest_display(current_x, current_y))
-    {
-        Some(display) => display,
-        None => {
-            log::warn!("could not get current display!");
-            return (current_x, current_y);
-        }
-    };
-
-    let new_x = current_x + dx;
-    let new_y = current_y + dy;
-
-    let final_display = get_display_at_point(new_x, new_y).unwrap_or(current_display);
-    let (min_x, min_y, max_x, max_y) = get_display_bounds(final_display);
-
-    clamp_point_to_bounds(
-        current_x, current_y, new_x, new_y, min_x, min_y, max_x, max_y,
-    )
-}
-
 #[async_trait]
 impl Emulation for MacOSEmulation {
     async fn consume(
@@ -485,19 +358,12 @@ impl Emulation for MacOSEmulation {
             Event::Pointer(pointer_event) => {
                 match pointer_event {
                     PointerEvent::Motion { time: _, dx, dy } => {
-                        let mut mouse_location = match self.get_mouse_location() {
-                            Some(l) => l,
-                            None => {
-                                log::warn!("could not get mouse location!");
-                                return Ok(());
-                            }
+                        let screen = MacScreen(&self.event_source);
+                        let moved = self.cursor.move_by(dx, dy, Instant::now(), &screen);
+                        let Some(moved) = moved else {
+                            log::warn!("could not get mouse location!");
+                            return Ok(());
                         };
-
-                        let (new_mouse_x, new_mouse_y) =
-                            clamp_to_screen_space(mouse_location.x, mouse_location.y, dx, dy);
-
-                        mouse_location.x = new_mouse_x;
-                        mouse_location.y = new_mouse_y;
 
                         // If any button is held, emit a drag event for it;
                         // otherwise emit a normal mouse-moved event.
@@ -510,7 +376,7 @@ impl Emulation for MacOSEmulation {
                         let event = match CGEvent::new_mouse_event(
                             self.event_source.clone(),
                             event_type,
-                            mouse_location,
+                            CGPoint::new(moved.to.x, moved.to.y),
                             CGMouseButton::Left,
                         ) {
                             Ok(e) => e,
@@ -519,8 +385,14 @@ impl Emulation for MacOSEmulation {
                                 return Ok(());
                             }
                         };
-                        event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, dx as i64);
-                        event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, dy as i64);
+                        event.set_integer_value_field(
+                            EventField::MOUSE_EVENT_DELTA_X,
+                            moved.delta.0,
+                        );
+                        event.set_integer_value_field(
+                            EventField::MOUSE_EVENT_DELTA_Y,
+                            moved.delta.1,
+                        );
                         event.post(CGEventTapLocation::HID);
                     }
                     PointerEvent::Button {
@@ -577,11 +449,15 @@ impl Emulation for MacOSEmulation {
                         }
 
                         log::debug!("click_state: {}", self.button_click_state);
-                        let location = self.get_mouse_location().unwrap();
+                        let screen = MacScreen(&self.event_source);
+                        let Some(location) = self.cursor.position(Instant::now(), &screen) else {
+                            log::warn!("could not get mouse location!");
+                            return Ok(());
+                        };
                         let event = match CGEvent::new_mouse_event(
                             self.event_source.clone(),
                             event_type,
-                            location,
+                            CGPoint::new(location.x, location.y),
                             mouse_button,
                         ) {
                             Ok(e) => e,
@@ -746,6 +622,10 @@ impl Emulation for MacOSEmulation {
     async fn destroy(&mut self, _handle: EmulationHandle) {}
 
     async fn terminate(&mut self) {}
+
+    fn resync(&mut self) {
+        self.cursor.resync();
+    }
 }
 
 fn update_modifiers(modifiers: &Cell<XMods>, key: u32, state: u8) -> bool {
@@ -858,74 +738,5 @@ mod tests {
             assert!(!is_function_key(key), "{key:#x}");
         }
         assert!(is_arrow_key(0x7B) && !is_arrow_key(0x69));
-    }
-
-    const LEFT: (u32, (f64, f64, f64, f64)) = (1, (0., 0., 1920., 1080.));
-    const RIGHT: (u32, (f64, f64, f64, f64)) = (2, (1920., 0., 3840., 1080.));
-
-    #[test]
-    fn removed_display_bounds_are_empty() {
-        assert!(is_empty((0., 0., 0., 0.)));
-        assert!(!is_empty(LEFT.1));
-        assert!(!is_empty((-1440., -900., 0., 0.)));
-    }
-
-    #[test]
-    fn nearest_display_no_displays() {
-        assert_eq!(nearest_display(0., 0., []), None);
-    }
-
-    #[test]
-    fn nearest_display_point_on_display() {
-        assert_eq!(nearest_display(100., 100., [LEFT, RIGHT]), Some(1));
-        assert_eq!(nearest_display(2000., 100., [LEFT, RIGHT]), Some(2));
-    }
-
-    #[test]
-    fn nearest_display_max_edge_is_exclusive() {
-        assert_eq!(nearest_display(1919., 500., [LEFT, RIGHT]), Some(1));
-        assert_eq!(nearest_display(1920., 500., [LEFT, RIGHT]), Some(2));
-    }
-
-    #[test]
-    fn nearest_display_cursor_on_removed_display() {
-        // cursor was on the right display, which has been disconnected
-        assert_eq!(nearest_display(3000., 500., [LEFT]), Some(1));
-        // a display remains on the other side, further away
-        let far_left = (3, (-1440., 0., 0., 900.));
-        assert_eq!(nearest_display(3000., 500., [far_left, LEFT]), Some(1));
-    }
-
-    #[test]
-    fn nearest_display_point_off_corner() {
-        let below_right = (3, (1920., 1080., 3840., 2160.));
-        assert_eq!(nearest_display(-50., -50., [below_right, LEFT]), Some(1));
-        assert_eq!(nearest_display(4000., 2500., [LEFT, below_right]), Some(3));
-    }
-
-    #[test]
-    fn clamp_point_within_valid_bounds() {
-        assert_eq!(
-            clamp_point_to_bounds(100.0, 200.0, 250.0, 300.0, 0.0, 0.0, 1920.0, 1080.0),
-            (250.0, 300.0)
-        );
-        assert_eq!(
-            clamp_point_to_bounds(100.0, 200.0, 5000.0, -10.0, 0.0, 0.0, 1920.0, 1080.0),
-            (1919.0, 0.0)
-        );
-    }
-
-    #[test]
-    fn clamp_point_handles_empty_or_invalid_bounds_without_panic() {
-        // CoreGraphics can report 0x0 bounds transiently when an external display disconnects.
-        assert_eq!(
-            clamp_point_to_bounds(50.0, 60.0, 55.0, 65.0, 0.0, 0.0, 0.0, 0.0),
-            (50.0, 60.0)
-        );
-        // Non-finite bounds should also fall back to the current cursor coordinates.
-        assert_eq!(
-            clamp_point_to_bounds(50.0, 60.0, 55.0, 65.0, 0.0, 0.0, CGFloat::NAN, 1080.0),
-            (50.0, 60.0)
-        );
     }
 }

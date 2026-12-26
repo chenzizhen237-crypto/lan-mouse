@@ -27,6 +27,11 @@ mod libei;
 #[cfg(target_os = "macos")]
 mod macos;
 
+// only macOS needs this, but it is tested everywhere
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod cursor;
+
 /// fallback input emulation (logs events)
 mod dummy;
 mod error;
@@ -271,6 +276,12 @@ impl InputEmulation {
         Ok(())
     }
 
+    /// Something else may have moved the cursor, e.g. because a peer has just
+    /// entered this device.
+    pub fn resync(&mut self) {
+        self.emulation.resync();
+    }
+
     pub fn has_pressed_keys(&self, handle: EmulationHandle) -> bool {
         self.pressed
             .get(&handle)
@@ -288,6 +299,9 @@ trait Emulation: Send {
     async fn create(&mut self, handle: EmulationHandle);
     async fn destroy(&mut self, handle: EmulationHandle);
     async fn terminate(&mut self);
+
+    /// see [`InputEmulation::resync`]
+    fn resync(&mut self) {}
 }
 
 #[cfg(test)]

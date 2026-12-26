@@ -331,7 +331,7 @@ pub(crate) struct EmulationProxy {
 
 enum ProxyRequest {
     Input(Event, SocketAddr, Timing),
-    /// do not hold back any motion of this peer
+    /// The peer enters or is about to leave: do not hold back its motion.
     Flush(SocketAddr),
     Remove(SocketAddr),
     Terminate,
@@ -551,6 +551,7 @@ impl EmulationTask {
                         self.emulate(emulation, &mut events, handle, pacer).await?;
                     },
                     request @ (ProxyRequest::Flush(addr) | ProxyRequest::Remove(addr)) => {
+                        emulation.resync();
                         let Some(&handle) = self.handles.get(&addr) else {
                             continue;
                         };
