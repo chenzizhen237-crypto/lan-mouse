@@ -2,7 +2,7 @@ use crate::capture_test::TestCaptureArgs;
 use crate::emulation_test::TestEmulationArgs;
 use clap::{Parser, Subcommand, ValueEnum};
 use notify::event::ModifyKind;
-use notify::{EventKind, RecommendedWatcher, Watcher};
+use notify::{Event, EventKind, RecommendedWatcher, Watcher};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::env::{self, VarError};
@@ -286,8 +286,8 @@ pub struct Config {
     config_toml: Option<ConfigToml>,
     /// filesystem watcher
     watcher: notify::RecommendedWatcher,
-    /// channel for filesystem events
-    watch_rx: tokio::sync::mpsc::Receiver<Result<notify::Event, notify::Error>>,
+    /// says that the config file may have changed
+    watch_rx: tokio::sync::mpsc::Receiver<()>,
     writer: Option<Writer>,
 }
 
@@ -370,6 +370,18 @@ fn replace(path: &Path, content: &str) -> io::Result<()> {
         let _ = fs::remove_file(&new);
     }
     written
+}
+
+/// Whether the file at `path` may have another content after this. Many editors replace
+/// it by renaming another one, and Windows does not tell what was modified.
+fn may_change(event: &Event, path: &Path) -> bool {
+    let kind = matches!(
+        event.kind,
+        EventKind::Create(_)
+            | EventKind::Modify(ModifyKind::Any | ModifyKind::Data(_) | ModifyKind::Name(_))
+            | EventKind::Remove(_)
+    );
+    event.need_rescan() || kind && event.paths.iter().any(|p| p == path)
 }
 
 pub struct ConfigClient {
@@ -516,10 +528,17 @@ impl Config {
             .or(config_toml.as_ref().and_then(|c| c.cert_path.clone()))
             .unwrap_or(default_path()?.join(CERT_FILE_NAME));
 
-        let (tx, watch_rx) = tokio::sync::mpsc::channel(16);
+        // One is enough, because the file is read after it was taken out. This must never
+        // block: most commands do not listen, and the watcher could not be stopped then.
+        let (tx, watch_rx) = tokio::sync::mpsc::channel(1);
+        let path = config_path.clone();
         let watcher = RecommendedWatcher::new(
-            move |res| {
-                let _ = tx.blocking_send(res);
+            move |event| match event {
+                Ok(event) if may_change(&event, &path) => {
+                    let _ = tx.try_send(());
+                }
+                Ok(_) => {}
+                Err(e) => log::warn!("failed to watch the config: {e}"),
             },
             notify::Config::default(),
         )?;
@@ -543,22 +562,19 @@ impl Config {
         Ok(())
     }
 
-    pub async fn changed(&mut self) -> Result<(), notify::Error> {
+    /// Waits until somebody else has changed the config file, and loads it.
+    pub async fn changed(&mut self) {
         loop {
-            let event = self.watch_rx.recv().await.expect("channel closed");
-            let event = event.expect("filesystem event");
-            if event.paths.contains(&self.config_path)
-                && matches!(
-                    event.kind,
-                    EventKind::Create(_)
-                        | EventKind::Modify(ModifyKind::Data(_))
-                        | EventKind::Remove(_)
-                )
-                // it is about to be replaced by what we already know
-                && !self.writer.as_ref().is_some_and(Writer::is_busy)
-                && self.read_from_disk()?
-            {
-                return Ok(());
+            self.watch_rx.recv().await.expect("channel closed");
+            // it is about to be replaced by what we already know
+            if self.writer.as_ref().is_some_and(Writer::is_busy) {
+                continue;
+            }
+            match self.read_from_disk() {
+                Ok(true) => return,
+                Ok(false) => {}
+                // it may be missing for a moment while an editor replaces it
+                Err(e) => log::warn!("{:?}: {e}", self.config_path),
             }
         }
     }
@@ -737,6 +753,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn frontends_know_the_default_release_bind() {
@@ -870,6 +887,118 @@ mod tests {
             let files = fs::read_dir(path.parent().unwrap()).unwrap();
             assert_eq!(files.count(), 1);
         });
+    }
+
+    /// fails instead of hanging
+    fn within(time: Duration, test: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = mpsc::channel();
+        let test = thread::spawn(move || {
+            test();
+            let _ = tx.send(());
+        });
+        match rx.recv_timeout(time) {
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("not done after {time:?}"),
+            _ => test.join().unwrap(),
+        }
+    }
+
+    #[test]
+    fn closing_the_config_never_hangs() {
+        within(Duration::from_secs(60), || {
+            with_config("close", ONE_CLIENT, |open| {
+                for _ in 0..200 {
+                    drop(open());
+                }
+                // not even if nobody has listened to any changes
+                let config = open();
+                for i in 0..100 {
+                    let port = format!("port = {}\n", 5000 + i);
+                    fs::write(config.config_path(), port).unwrap();
+                    thread::sleep(Duration::from_millis(5));
+                }
+            });
+        });
+    }
+
+    /// whether a change by somebody else is noticed in time
+    async fn is_changed(config: &mut Config, time: Duration) -> bool {
+        tokio::time::timeout(time, config.changed()).await.is_ok()
+    }
+
+    /// loads changes until this one is there
+    async fn wait_for_port(config: &mut Config, port: u16) {
+        while config.port() != port {
+            let changed = is_changed(config, Duration::from_secs(20)).await;
+            assert!(changed, "port {port} was not loaded");
+        }
+    }
+
+    #[test]
+    fn config_edited_by_hand_is_loaded() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        with_config("reload", ONE_CLIENT, |open| {
+            runtime.block_on(async {
+                let mut config = open();
+                let path = config.config_path().to_owned();
+                let quiet = Duration::from_secs(2);
+                let edit = |port| fs::write(&path, format!("port = {port}\n")).unwrap();
+                let rename = |port| {
+                    let new = path.with_file_name("edited.toml");
+                    fs::write(&new, format!("port = {port}\n")).unwrap();
+                    fs::rename(&new, &path).unwrap();
+                };
+                edit(5001);
+                wait_for_port(&mut config, 5001).await;
+                rename(5002);
+                wait_for_port(&mut config, 5002).await;
+                // what was saved here is not loaded again
+                config.set_port(5003);
+                config.write_back();
+                assert!(!is_changed(&mut config, quiet).await);
+                config.flush();
+                assert!(!is_changed(&mut config, quiet).await);
+                assert_eq!(config.port(), 5003);
+                // and the new file is still watched
+                edit(5004);
+                wait_for_port(&mut config, 5004).await;
+                rename(5005);
+                wait_for_port(&mut config, 5005).await;
+                // it is not there for a moment
+                fs::remove_file(&path).unwrap();
+                assert!(!is_changed(&mut config, quiet).await);
+                edit(5006);
+                wait_for_port(&mut config, 5006).await;
+            });
+        });
+    }
+
+    #[test]
+    fn only_new_content_matters() {
+        use notify::event::{AccessKind, DataChange, MetadataKind, RenameMode};
+        let path = Path::new("/config/config.toml");
+        let may_change = |kind, name: &str| {
+            let event = Event::new(kind).add_path(path.with_file_name(name));
+            may_change(&event, path)
+        };
+        for kind in [
+            EventKind::Modify(ModifyKind::Any),
+            EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+            EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+        ] {
+            assert!(may_change(kind, CONFIG_FILE_NAME), "{kind:?}");
+            assert!(!may_change(kind, "config.toml.new"), "{kind:?}");
+        }
+        // reading it is no reason to read it again
+        for kind in [
+            EventKind::Access(AccessKind::Any),
+            EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)),
+        ] {
+            assert!(!may_change(kind, CONFIG_FILE_NAME), "{kind:?}");
+        }
     }
 
     #[cfg(unix)]
