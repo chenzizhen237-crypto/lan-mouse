@@ -1,16 +1,18 @@
 use crate::scroll_accumulator::Scroll120Accumulator;
 
-use super::{Emulation, EmulationHandle, error::EmulationError};
+use super::{
+    Emulation, EmulationHandle,
+    cursor::{CursorTracker, Display, Point, Screen},
+    error::EmulationError,
+    key_repeat::{KeyRepeat, Keyboard},
+};
 use async_trait::async_trait;
 use bitflags::bitflags;
 use core_foundation::{base::TCFType, string::CFString};
 use core_foundation_sys::preferences::{
     CFPreferencesGetAppBooleanValue, kCFPreferencesAnyApplication,
 };
-use core_graphics::base::CGFloat;
-use core_graphics::display::{
-    CGDirectDisplayID, CGDisplay, CGDisplayBounds, CGGetDisplaysWithRect, CGPoint, CGRect, CGSize,
-};
+use core_graphics::display::{CGDisplay, CGPoint};
 use core_graphics::event::{
     CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGKeyCode, CGMouseButton, EventField,
     ScrollEventUnit,
@@ -24,14 +26,10 @@ use keycode::{KeyMap, KeyMapping};
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::{sync::Notify, task::JoinHandle};
 
 use super::error::MacOSEmulationCreationError;
 
-const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(500);
-const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
 const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(500);
 
 /// lines scrolled per wheel detent (120 units)
@@ -40,8 +38,8 @@ const LINES_PER_STEP: i32 = 3;
 pub(crate) struct MacOSEmulation {
     /// global event source for all events
     event_source: CGEventSource,
-    /// task handle for key repeats
-    repeat_task: Option<JoinHandle<()>>,
+    cursor: CursorTracker,
+    key_repeat: KeyRepeat<MacKeyboard>,
     /// current state of the mouse buttons (tracked by evdev button code)
     pressed_buttons: HashSet<u32>,
     /// button previously pressed (evdev button code)
@@ -50,10 +48,11 @@ pub(crate) struct MacOSEmulation {
     previous_button_click: Option<Instant>,
     /// click state, i.e. number of clicks in quick succession
     button_click_state: i64,
+    /// Which modifier keys are held, as device-dependent bits: there may be two of
+    /// each kind.
+    modifier_keys: u64,
     /// current modifier state
     modifier_state: Rc<Cell<XMods>>,
-    /// notify to cancel key repeats
-    notify_repeat_task: Arc<Notify>,
     /// cached key for `natural_scroll_enabled`
     natural_scroll_key: CFString,
     /// accumulates high-resolution scroll into whole lines
@@ -88,78 +87,77 @@ fn natural_scroll_enabled(key: &CFString) -> bool {
 
 unsafe impl Send for MacOSEmulation {}
 
+struct MacScreen<'a>(&'a CGEventSource);
+
+impl Screen for MacScreen<'_> {
+    fn cursor(&self) -> Option<Point> {
+        let event = CGEvent::new(self.0.clone()).ok()?;
+        let CGPoint { x, y } = event.location();
+        Some(Point { x, y })
+    }
+
+    fn displays(&self) -> Option<Vec<Display>> {
+        let ids = CGDisplay::active_displays()
+            .inspect_err(|e| log::warn!("error getting active displays: {e}"))
+            .ok()?;
+        let displays = ids.into_iter().filter_map(|id| {
+            let bounds = CGDisplay::new(id).bounds();
+            let (origin, size) = (bounds.origin, bounds.size);
+            Display::new(origin.x, origin.y, size.width, size.height)
+        });
+        Some(displays.collect())
+    }
+}
+
 impl MacOSEmulation {
     pub(crate) fn new() -> Result<Self, MacOSEmulationCreationError> {
         request_macos_emulation_permissions()?;
 
         let event_source = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
             .map_err(|_| MacOSEmulationCreationError::EventSourceCreation)?;
+        let modifier_state = Rc::new(Cell::new(XMods::empty()));
+        let keyboard = MacKeyboard {
+            event_source: event_source.clone(),
+            modifiers: modifier_state.clone(),
+        };
         Ok(Self {
             event_source,
+            cursor: CursorTracker::default(),
             pressed_buttons: HashSet::new(),
             previous_button: None,
             previous_button_click: None,
             button_click_state: 0,
-            repeat_task: None,
-            notify_repeat_task: Arc::new(Notify::new()),
-            modifier_state: Rc::new(Cell::new(XMods::empty())),
+            key_repeat: KeyRepeat::new(keyboard),
+            modifier_keys: 0,
+            modifier_state,
             natural_scroll_key: CFString::new("com.apple.swipescrolldirection"),
             scroll_accumulator: Scroll120Accumulator::new(120 / LINES_PER_STEP),
         })
     }
+}
 
-    fn get_mouse_location(&self) -> Option<CGPoint> {
-        let event: CGEvent = CGEvent::new(self.event_source.clone()).ok()?;
-        Some(event.location())
-    }
+#[derive(Clone)]
+struct MacKeyboard {
+    event_source: CGEventSource,
+    modifiers: Rc<Cell<XMods>>,
+}
 
-    async fn spawn_repeat_task(&mut self, key: u16) {
-        // there can only be one repeating key and it's
-        // always the last to be pressed
-        self.cancel_repeat_task().await;
-        // initial key event
-        key_event(self.event_source.clone(), key, 1, self.modifier_state.get());
-        // repeat task
-        let event_source = self.event_source.clone();
-        let notify = self.notify_repeat_task.clone();
-        let modifiers = self.modifier_state.clone();
-        let repeat_task = tokio::task::spawn_local(async move {
-            let stop = tokio::select! {
-                _ = tokio::time::sleep(DEFAULT_REPEAT_DELAY) => false,
-                _ = notify.notified() => true,
-            };
-            if !stop {
-                loop {
-                    key_event(event_source.clone(), key, 1, modifiers.get());
-                    tokio::select! {
-                        _ = tokio::time::sleep(DEFAULT_REPEAT_INTERVAL) => {},
-                        _ = notify.notified() => break,
-                    }
-                }
-            }
-            // Always release the key with the correct CGKeyCode, regardless of
-            // whether the repeat loop ran. This matches @feschber's review
-            // request: "still release the key repeat task but with the correct
-            // code."
-            //
-            // Do NOT call update_modifiers here: `key` is a Mac CGKeyCode but
-            // update_modifiers expects a Linux evdev scancode, and the two
-            // codespaces collide (e.g. Mac LeftShift=56 == Linux KeyLeftAlt=56,
-            // Mac Down=125 == Linux KeyLeftMeta=125), corrupting modifier
-            // state for chords like Shift+Option+X or Cmd+Down. Modifier state
-            // is owned by the main consume() loop, which already calls
-            // update_modifiers with the correct Linux scancode on the real key
-            // release event from the client.
-            key_event(event_source.clone(), key, 0, modifiers.get());
-        });
-        self.repeat_task = Some(repeat_task);
-    }
-
-    async fn cancel_repeat_task(&mut self) {
-        if let Some(task) = self.repeat_task.take() {
-            self.notify_repeat_task.notify_waiters();
-            let _ = task.await;
-        }
+impl Keyboard for MacKeyboard {
+    /// Posts a key with the current modifiers.
+    ///
+    /// Do NOT call update_modifiers here: `key` is a Mac CGKeyCode but
+    /// update_modifiers expects a Linux evdev scancode, and the two codespaces
+    /// collide (e.g. Mac LeftShift=56 == Linux KeyLeftAlt=56, Mac Down=125 ==
+    /// Linux KeyLeftMeta=125), corrupting modifier state for chords like
+    /// Shift+Option+X or Cmd+Down. Modifier state is owned by consume(), which
+    /// calls update_modifiers with the Linux scancode of the client's event.
+    fn post(&self, key: u16, pressed: bool) {
+        key_event(
+            self.event_source.clone(),
+            key,
+            pressed.into(),
+            self.modifiers.get(),
+        );
     }
 }
 
@@ -263,16 +261,31 @@ fn key_event(event_source: CGEventSource, key: u16, state: u8, modifiers: XMods)
 /// `FlagsChanged` events. The event is built as a key-down so it gets a valid
 /// keycode; the type is then overridden to `FlagsChanged` and the *current*
 /// modifier flags (already updated by the caller) describe the new state.
-fn modifier_key_event(event_source: CGEventSource, key: u16, depressed: XMods) {
+fn modifier_key_event(event_source: CGEventSource, key: u16, depressed: XMods, held: u64) {
     let Ok(event) = CGEvent::new_keyboard_event(event_source, key, true) else {
         log::warn!("could not create modifier key event");
         return;
     };
     event.set_type(CGEventType::FlagsChanged);
-    event.set_flags(modifier_flags_changed_flags(depressed));
+    event.set_flags(modifier_flags_changed_flags(depressed, held));
     event.post(CGEventTapLocation::HID);
     log::trace!("modifier key event: {key} {depressed:?}");
 }
+
+// device-dependent bits of the modifier keys (IOLLEvent.h)
+const NX_DEVICE_L_CTRL: u64 = 0x0000_0001;
+const NX_DEVICE_L_SHIFT: u64 = 0x0000_0002;
+const NX_DEVICE_R_SHIFT: u64 = 0x0000_0004;
+const NX_DEVICE_L_CMD: u64 = 0x0000_0008;
+const NX_DEVICE_R_CMD: u64 = 0x0000_0010;
+const NX_DEVICE_L_ALT: u64 = 0x0000_0020;
+const NX_DEVICE_R_ALT: u64 = 0x0000_0040;
+const NX_DEVICE_R_CTRL: u64 = 0x0000_2000;
+
+const SHIFT_KEYS: u64 = NX_DEVICE_L_SHIFT | NX_DEVICE_R_SHIFT;
+const CTRL_KEYS: u64 = NX_DEVICE_L_CTRL | NX_DEVICE_R_CTRL;
+const ALT_KEYS: u64 = NX_DEVICE_L_ALT | NX_DEVICE_R_ALT;
+const CMD_KEYS: u64 = NX_DEVICE_L_CMD | NX_DEVICE_R_CMD;
 
 /// Builds the flag set for a modifier `FlagsChanged` event.
 ///
@@ -292,185 +305,31 @@ fn modifier_key_event(event_source: CGEventSource, key: u16, depressed: XMods) {
 /// (`deviceIndependentFlagsMask`) and ignore these bits, so emitting them is
 /// hardware-faithful and safe for every app — no VM/bundle-id detection is
 /// required. See issue #450 and https://developer.apple.com/forums/thread/766014
-fn modifier_flags_changed_flags(depressed: XMods) -> CGEventFlags {
-    // Device-dependent left/right modifier bits (IOLLEvent.h). lan-mouse collapses
-    // left and right modifiers into a single mask, so we emit the left-hand device
-    // bit; AltGr (Mod5 / ISO_Level3_Shift) is physically the right Alt, so it maps
-    // to the right Option bit.
-    const NX_DEVICE_L_CTRL: u64 = 0x0000_0001;
-    const NX_DEVICE_L_SHIFT: u64 = 0x0000_0002;
-    const NX_DEVICE_L_CMD: u64 = 0x0000_0008;
-    const NX_DEVICE_L_ALT: u64 = 0x0000_0020;
-    const NX_DEVICE_R_ALT: u64 = 0x0000_0040;
-
+///
+/// `held` are the device-dependent bits of the keys which are down. A peer may
+/// report a modifier without the key it belongs to. The left one is assumed then,
+/// except for AltGr (Mod5 / ISO_Level3_Shift), which is physically the right Alt.
+fn modifier_flags_changed_flags(depressed: XMods, held: u64) -> CGEventFlags {
     let mut device_bits: u64 = 0;
-    if depressed.contains(XMods::ShiftMask) {
-        device_bits |= NX_DEVICE_L_SHIFT;
-    }
-    if depressed.contains(XMods::ControlMask) {
-        device_bits |= NX_DEVICE_L_CTRL;
-    }
-    if depressed.contains(XMods::Mod1Mask) {
-        device_bits |= NX_DEVICE_L_ALT;
-    }
-    if depressed.contains(XMods::Mod5Mask) {
-        device_bits |= NX_DEVICE_R_ALT;
-    }
-    if depressed.contains(XMods::Mod4Mask) {
-        device_bits |= NX_DEVICE_L_CMD;
+    for (mask, keys, default) in [
+        (XMods::ShiftMask, SHIFT_KEYS, NX_DEVICE_L_SHIFT),
+        (XMods::ControlMask, CTRL_KEYS, NX_DEVICE_L_CTRL),
+        (XMods::Mod1Mask, ALT_KEYS, NX_DEVICE_L_ALT),
+        (XMods::Mod5Mask, ALT_KEYS, NX_DEVICE_R_ALT),
+        (XMods::Mod4Mask, CMD_KEYS, NX_DEVICE_L_CMD),
+    ] {
+        if depressed.contains(mask) {
+            device_bits |= match held & keys {
+                0 => default,
+                keys => keys,
+            };
+        }
     }
 
     // CGEventFlagNonCoalesced is bit 8 (0x100), the marker a real hardware
     // FlagsChanged carries on both press and release; VZ expects it present.
     let flags = to_cgevent_flags(depressed) | CGEventFlags::CGEventFlagNonCoalesced;
     CGEventFlags::from_bits_retain(flags.bits() | device_bits)
-}
-
-fn get_display_at_point(x: CGFloat, y: CGFloat) -> Option<CGDirectDisplayID> {
-    let mut displays: [CGDirectDisplayID; 16] = [0; 16];
-    let mut display_count: u32 = 0;
-    let rect = CGRect::new(&CGPoint::new(x, y), &CGSize::new(0.0, 0.0));
-
-    let error = unsafe {
-        CGGetDisplaysWithRect(
-            rect,
-            1,
-            displays.as_mut_ptr(),
-            &mut display_count as *mut u32,
-        )
-    };
-
-    if error != 0 {
-        log::warn!("error getting displays at point ({x}, {y}): {error}");
-        return Option::None;
-    }
-
-    if display_count == 0 {
-        log::debug!("no displays found at point ({x}, {y})");
-        return Option::None;
-    }
-
-    displays.first().copied()
-}
-
-fn get_display_bounds(display: CGDirectDisplayID) -> (CGFloat, CGFloat, CGFloat, CGFloat) {
-    unsafe {
-        let bounds = CGDisplayBounds(display);
-        let min_x = bounds.origin.x;
-        let max_x = bounds.origin.x + bounds.size.width;
-        let min_y = bounds.origin.y;
-        let max_y = bounds.origin.y + bounds.size.height;
-        (min_x as f64, min_y as f64, max_x as f64, max_y as f64)
-    }
-}
-
-/// `CGDisplayBounds` returns an empty rect for displays that no longer exist.
-fn is_empty((min_x, min_y, max_x, max_y): (CGFloat, CGFloat, CGFloat, CGFloat)) -> bool {
-    max_x <= min_x || max_y <= min_y
-}
-
-/// Returns the active display closest to the given point.
-/// Used when the cursor is not on any display, which can happen
-/// after the display configuration changed (e.g. a display was removed).
-fn get_nearest_display(x: CGFloat, y: CGFloat) -> Option<CGDirectDisplayID> {
-    let displays = match CGDisplay::active_displays() {
-        Ok(displays) => displays,
-        Err(error) => {
-            log::warn!("error getting active displays: {error}");
-            return None;
-        }
-    };
-    nearest_display(
-        x,
-        y,
-        displays
-            .into_iter()
-            .map(|display| (display, get_display_bounds(display)))
-            .filter(|(_, bounds)| !is_empty(*bounds)),
-    )
-}
-
-/// Returns the display whose bounds `(min_x, min_y, max_x, max_y)` are closest
-/// to the given point. `max_x` / `max_y` are exclusive.
-fn nearest_display(
-    x: CGFloat,
-    y: CGFloat,
-    displays: impl IntoIterator<Item = (CGDirectDisplayID, (CGFloat, CGFloat, CGFloat, CGFloat))>,
-) -> Option<CGDirectDisplayID> {
-    let distance_sq = |(min_x, min_y, max_x, max_y): (CGFloat, CGFloat, CGFloat, CGFloat)| {
-        let dx: CGFloat = (min_x - x).max(x - (max_x - 1.)).max(0.);
-        let dy: CGFloat = (min_y - y).max(y - (max_y - 1.)).max(0.);
-        dx * dx + dy * dy
-    };
-    displays
-        .into_iter()
-        .min_by(|(_, a), (_, b)| distance_sq(*a).total_cmp(&distance_sq(*b)))
-        .map(|(display, _)| display)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn clamp_point_to_bounds(
-    current_x: CGFloat,
-    current_y: CGFloat,
-    new_x: CGFloat,
-    new_y: CGFloat,
-    min_x: CGFloat,
-    min_y: CGFloat,
-    max_x: CGFloat,
-    max_y: CGFloat,
-) -> (CGFloat, CGFloat) {
-    let hi_x = max_x - 1.;
-    let hi_y = max_y - 1.;
-    // When a display disconnects or switches inputs mid-session, CoreGraphics can briefly
-    // report 0x0 bounds (min = 0.0, max = 0.0 -> max - 1.0 = -1.0), which panics f64::clamp.
-    if !min_x.is_finite()
-        || !hi_x.is_finite()
-        || !min_y.is_finite()
-        || !hi_y.is_finite()
-        || hi_x < min_x
-        || hi_y < min_y
-    {
-        log::warn!(
-            "ignoring invalid display bounds ({min_x}, {min_y})..({max_x}, {max_y}) while clamping"
-        );
-        return (current_x, current_y);
-    }
-
-    (new_x.clamp(min_x, hi_x), new_y.clamp(min_y, hi_y))
-}
-
-fn clamp_to_screen_space(
-    current_x: CGFloat,
-    current_y: CGFloat,
-    dx: CGFloat,
-    dy: CGFloat,
-) -> (CGFloat, CGFloat) {
-    // Check which display the mouse is currently on
-    // Determine what the location of the mouse would be after applying the move
-    // Get the display at the new location
-    // If the point is not on a display
-    //   Clamp the mouse to the current display
-    // Else If the point is on a display
-    //   Clamp the mouse to the new display
-    let current_display = match get_display_at_point(current_x, current_y)
-        .or_else(|| get_nearest_display(current_x, current_y))
-    {
-        Some(display) => display,
-        None => {
-            log::warn!("could not get current display!");
-            return (current_x, current_y);
-        }
-    };
-
-    let new_x = current_x + dx;
-    let new_y = current_y + dy;
-
-    let final_display = get_display_at_point(new_x, new_y).unwrap_or(current_display);
-    let (min_x, min_y, max_x, max_y) = get_display_bounds(final_display);
-
-    clamp_point_to_bounds(
-        current_x, current_y, new_x, new_y, min_x, min_y, max_x, max_y,
-    )
 }
 
 #[async_trait]
@@ -485,19 +344,12 @@ impl Emulation for MacOSEmulation {
             Event::Pointer(pointer_event) => {
                 match pointer_event {
                     PointerEvent::Motion { time: _, dx, dy } => {
-                        let mut mouse_location = match self.get_mouse_location() {
-                            Some(l) => l,
-                            None => {
-                                log::warn!("could not get mouse location!");
-                                return Ok(());
-                            }
+                        let screen = MacScreen(&self.event_source);
+                        let moved = self.cursor.move_by(dx, dy, Instant::now(), &screen);
+                        let Some(moved) = moved else {
+                            log::warn!("could not get mouse location!");
+                            return Ok(());
                         };
-
-                        let (new_mouse_x, new_mouse_y) =
-                            clamp_to_screen_space(mouse_location.x, mouse_location.y, dx, dy);
-
-                        mouse_location.x = new_mouse_x;
-                        mouse_location.y = new_mouse_y;
 
                         // If any button is held, emit a drag event for it;
                         // otherwise emit a normal mouse-moved event.
@@ -510,7 +362,7 @@ impl Emulation for MacOSEmulation {
                         let event = match CGEvent::new_mouse_event(
                             self.event_source.clone(),
                             event_type,
-                            mouse_location,
+                            CGPoint::new(moved.to.x, moved.to.y),
                             CGMouseButton::Left,
                         ) {
                             Ok(e) => e,
@@ -519,8 +371,14 @@ impl Emulation for MacOSEmulation {
                                 return Ok(());
                             }
                         };
-                        event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, dx as i64);
-                        event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, dy as i64);
+                        event.set_integer_value_field(
+                            EventField::MOUSE_EVENT_DELTA_X,
+                            moved.delta.0,
+                        );
+                        event.set_integer_value_field(
+                            EventField::MOUSE_EVENT_DELTA_Y,
+                            moved.delta.1,
+                        );
                         event.post(CGEventTapLocation::HID);
                     }
                     PointerEvent::Button {
@@ -577,11 +435,15 @@ impl Emulation for MacOSEmulation {
                         }
 
                         log::debug!("click_state: {}", self.button_click_state);
-                        let location = self.get_mouse_location().unwrap();
+                        let screen = MacScreen(&self.event_source);
+                        let Some(location) = self.cursor.position(Instant::now(), &screen) else {
+                            log::warn!("could not get mouse location!");
+                            return Ok(());
+                        };
                         let event = match CGEvent::new_mouse_event(
                             self.event_source.clone(),
                             event_type,
-                            location,
+                            CGPoint::new(location.x, location.y),
                             mouse_button,
                         ) {
                             Ok(e) => e,
@@ -700,7 +562,8 @@ impl Emulation for MacOSEmulation {
                             }
                         },
                     };
-                    let is_modifier = update_modifiers(&self.modifier_state, key, state);
+                    let is_modifier =
+                        update_modifiers(&self.modifier_state, &mut self.modifier_keys, key, state);
                     if is_modifier {
                         // Modifier keys are posted as FlagsChanged events carrying
                         // their real keycode (see modifier_key_event). They must NOT
@@ -712,12 +575,13 @@ impl Emulation for MacOSEmulation {
                             self.event_source.clone(),
                             code,
                             self.modifier_state.get(),
+                            self.modifier_keys,
                         );
                     } else {
                         match state {
                             // pressed
-                            1 => self.spawn_repeat_task(code).await,
-                            _ => self.cancel_repeat_task().await,
+                            1 => self.key_repeat.press(code),
+                            _ => self.key_repeat.release(),
                         }
                     }
                 }
@@ -745,10 +609,18 @@ impl Emulation for MacOSEmulation {
 
     async fn destroy(&mut self, _handle: EmulationHandle) {}
 
-    async fn terminate(&mut self) {}
+    async fn terminate(&mut self) {
+        self.key_repeat.release();
+    }
+
+    fn resync(&mut self) {
+        self.cursor.resync();
+    }
 }
 
-fn update_modifiers(modifiers: &Cell<XMods>, key: u32, state: u8) -> bool {
+/// `held` are the device-dependent bits of the modifier keys which are down.
+/// Returns whether `key` is one of them.
+fn update_modifiers(modifiers: &Cell<XMods>, held: &mut u64, key: u32, state: u8) -> bool {
     if let Ok(key) = scancode::Linux::try_from(key) {
         // Caps Lock is a LOCKING modifier: a press toggles a persistent state
         // rather than being active only while physically held. Toggle on
@@ -765,22 +637,24 @@ fn update_modifiers(modifiers: &Cell<XMods>, key: u32, state: u8) -> bool {
             }
             return true;
         }
-        let mask = match key {
-            scancode::Linux::KeyLeftShift | scancode::Linux::KeyRightShift => XMods::ShiftMask,
-            scancode::Linux::KeyLeftCtrl | scancode::Linux::KeyRightCtrl => XMods::ControlMask,
-            scancode::Linux::KeyLeftAlt | scancode::Linux::KeyRightAlt => XMods::Mod1Mask,
-            scancode::Linux::KeyLeftMeta | scancode::Linux::KeyRightMeta => XMods::Mod4Mask,
-            _ => XMods::empty(),
+        let (mask, keys, bit) = match key {
+            scancode::Linux::KeyLeftShift => (XMods::ShiftMask, SHIFT_KEYS, NX_DEVICE_L_SHIFT),
+            scancode::Linux::KeyRightShift => (XMods::ShiftMask, SHIFT_KEYS, NX_DEVICE_R_SHIFT),
+            scancode::Linux::KeyLeftCtrl => (XMods::ControlMask, CTRL_KEYS, NX_DEVICE_L_CTRL),
+            scancode::Linux::KeyRightCtrl => (XMods::ControlMask, CTRL_KEYS, NX_DEVICE_R_CTRL),
+            scancode::Linux::KeyLeftAlt => (XMods::Mod1Mask, ALT_KEYS, NX_DEVICE_L_ALT),
+            scancode::Linux::KeyRightAlt => (XMods::Mod1Mask, ALT_KEYS, NX_DEVICE_R_ALT),
+            scancode::Linux::KeyLeftMeta => (XMods::Mod4Mask, CMD_KEYS, NX_DEVICE_L_CMD),
+            scancode::Linux::KeyRightMeta => (XMods::Mod4Mask, CMD_KEYS, NX_DEVICE_R_CMD),
+            _ => return false,
         };
-        // unchanged
-        if mask.is_empty() {
-            return false;
+        match state {
+            1 => *held |= bit,
+            _ => *held &= !bit,
         }
         let mut mods = modifiers.get();
-        match state {
-            1 => mods.insert(mask),
-            _ => mods.remove(mask),
-        }
+        // the other key of the same kind may still be held
+        mods.set(mask, *held & keys != 0);
         modifiers.set(mods);
         true
     } else {
@@ -860,72 +734,31 @@ mod tests {
         assert!(is_arrow_key(0x7B) && !is_arrow_key(0x69));
     }
 
-    const LEFT: (u32, (f64, f64, f64, f64)) = (1, (0., 0., 1920., 1080.));
-    const RIGHT: (u32, (f64, f64, f64, f64)) = (2, (1920., 0., 3840., 1080.));
-
     #[test]
-    fn removed_display_bounds_are_empty() {
-        assert!(is_empty((0., 0., 0., 0.)));
-        assert!(!is_empty(LEFT.1));
-        assert!(!is_empty((-1440., -900., 0., 0.)));
+    fn left_and_right_modifiers_are_distinct() {
+        const LEFT: u32 = scancode::Linux::KeyLeftShift as u32;
+        const RIGHT: u32 = scancode::Linux::KeyRightShift as u32;
+        let modifiers = Cell::new(XMods::empty());
+        let mut held = 0;
+        // key, state, keys which are held afterwards
+        for (key, state, keys) in [
+            (LEFT, 1, NX_DEVICE_L_SHIFT),
+            (RIGHT, 1, SHIFT_KEYS),
+            (LEFT, 0, NX_DEVICE_R_SHIFT),
+            (RIGHT, 0, 0),
+        ] {
+            assert!(update_modifiers(&modifiers, &mut held, key, state));
+            assert_eq!(held, keys);
+            assert_eq!(modifiers.get().contains(XMods::ShiftMask), keys != 0);
+            let flags = modifier_flags_changed_flags(modifiers.get(), held);
+            assert_eq!(flags.bits() & SHIFT_KEYS, keys);
+        }
     }
 
     #[test]
-    fn nearest_display_no_displays() {
-        assert_eq!(nearest_display(0., 0., []), None);
-    }
-
-    #[test]
-    fn nearest_display_point_on_display() {
-        assert_eq!(nearest_display(100., 100., [LEFT, RIGHT]), Some(1));
-        assert_eq!(nearest_display(2000., 100., [LEFT, RIGHT]), Some(2));
-    }
-
-    #[test]
-    fn nearest_display_max_edge_is_exclusive() {
-        assert_eq!(nearest_display(1919., 500., [LEFT, RIGHT]), Some(1));
-        assert_eq!(nearest_display(1920., 500., [LEFT, RIGHT]), Some(2));
-    }
-
-    #[test]
-    fn nearest_display_cursor_on_removed_display() {
-        // cursor was on the right display, which has been disconnected
-        assert_eq!(nearest_display(3000., 500., [LEFT]), Some(1));
-        // a display remains on the other side, further away
-        let far_left = (3, (-1440., 0., 0., 900.));
-        assert_eq!(nearest_display(3000., 500., [far_left, LEFT]), Some(1));
-    }
-
-    #[test]
-    fn nearest_display_point_off_corner() {
-        let below_right = (3, (1920., 1080., 3840., 2160.));
-        assert_eq!(nearest_display(-50., -50., [below_right, LEFT]), Some(1));
-        assert_eq!(nearest_display(4000., 2500., [LEFT, below_right]), Some(3));
-    }
-
-    #[test]
-    fn clamp_point_within_valid_bounds() {
-        assert_eq!(
-            clamp_point_to_bounds(100.0, 200.0, 250.0, 300.0, 0.0, 0.0, 1920.0, 1080.0),
-            (250.0, 300.0)
-        );
-        assert_eq!(
-            clamp_point_to_bounds(100.0, 200.0, 5000.0, -10.0, 0.0, 0.0, 1920.0, 1080.0),
-            (1919.0, 0.0)
-        );
-    }
-
-    #[test]
-    fn clamp_point_handles_empty_or_invalid_bounds_without_panic() {
-        // CoreGraphics can report 0x0 bounds transiently when an external display disconnects.
-        assert_eq!(
-            clamp_point_to_bounds(50.0, 60.0, 55.0, 65.0, 0.0, 0.0, 0.0, 0.0),
-            (50.0, 60.0)
-        );
-        // Non-finite bounds should also fall back to the current cursor coordinates.
-        assert_eq!(
-            clamp_point_to_bounds(50.0, 60.0, 55.0, 65.0, 0.0, 0.0, CGFloat::NAN, 1080.0),
-            (50.0, 60.0)
-        );
+    fn modifiers_without_a_key_are_the_left_ones() {
+        let bits = |mods| modifier_flags_changed_flags(mods, 0).bits() & 0x20ff;
+        assert_eq!(bits(XMods::ShiftMask), NX_DEVICE_L_SHIFT);
+        assert_eq!(bits(XMods::Mod5Mask), NX_DEVICE_R_ALT);
     }
 }

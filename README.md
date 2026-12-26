@@ -415,6 +415,18 @@ which is Lan Mouse without a console window. If that is not started from a termi
 
 The log level is set with the environment variable `LAN_MOUSE_LOG_LEVEL`
 (`error`, `warn`, `info`, `debug` or `trace`).
+
+Set `LAN_MOUSE_LATENCY_STATS=1` on both devices to find out where input is delayed. Every 10 seconds, the median, 90th and
+99th percentile and the maximum are logged for each step:
+
+| step                 | logged by     | time                                                                             |
+|----------------------|---------------|----------------------------------------------------------------------------------|
+| `capture to send`    | sender, macOS | from intercepting an event until it was sent                                     |
+| `arrival jitter`     | receiver      | how much the time between two events changed on the way, needs this version on both ends |
+| `receive to emulate` | receiver      | from receiving an event until it is emulated                                     |
+| `emulate`            | receiver      | duration of the system call(s) emulating it                                      |
+
+The clocks of the devices do not have to be synchronized. The statistics do not contain keys, addresses or names.
 </details>
 
 ## Systemd Service

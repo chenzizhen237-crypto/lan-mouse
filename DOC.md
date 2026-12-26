@@ -75,3 +75,32 @@ This ensures that
 - b) As soon as a virtual input enters another client, lan-mouse will stop receiving events,
 which ensures clients can only be controlled directly and not indirectly through other clients.
 
+## Versions and Capabilities
+All versions understand the events in `lan-mouse-proto/src/lib.rs`. Whatever was added later is only sent to a device
+which has announced on the same connection that it supports it:
+
+- The device which accepts a connection sends `Hello` with its commit and its capabilities, the other one answers with
+  its own. Older versions ignore the capabilities, and do not send any.
+- The device which connects never sends `Hello` first, because v0.11.0 would close the connection.
+- The commit is only displayed. It does not tell what a device supports.
+
+## Sessions
+If both devices support it, input is sent in numbered frames which belong to a session. A session begins when the pointer
+enters the other device and ends when it leaves.
+
+- Keys, buttons and scrolling are sent again until they are acknowledged, and take effect once and in order.
+- Each frame contains the whole motion since the session began, so lost motion is part of the next frame.
+- The keys and buttons which are held are reported every 100ms. Anything else is released.
+- Input of a session which is over is ignored. If nothing was heard of a session for 1.2s, it is over.
+- If the other device does not respond, or if input was not acknowledged 300ms after leaving, the session is abandoned:
+  the other device releases everything, but nothing else takes effect anymore.
+- A session belongs to the connection it began on. When a device connects again, its older connections are not used until
+  pings have kept arriving on them for 300ms: what was delayed in the network does not arrive regularly, but a device with
+  several addresses may still be using one of them.
+
+See `lan-mouse-proto/src/message.rs` for the format and `src/session.rs` for both ends.
+
+## Smooth Motion
+On a wireless network, events often arrive in bursts. Frames contain the time when they were sent, so the receiving device
+can spread a burst over a few steps of 8ms instead of letting the pointer jump. Motion which arrives in time is not
+delayed, and neither are keys, buttons and scrolling. See `src/pacer.rs`.

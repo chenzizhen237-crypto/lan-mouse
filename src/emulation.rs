@@ -1,10 +1,14 @@
+use crate::capture::sleep_until;
 use crate::config::local_commit;
+use crate::latency::{self, Arrivals, Stage};
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
+use crate::pacer::{Pacer, Timing};
 use crate::peer_health::{PeerSilence, SilenceAction};
+use crate::session::{Delivery, Inbox, LATE, closed};
 use futures::StreamExt;
 use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError, WindowIdentifier};
-use input_event::Event;
-use lan_mouse_proto::{Position, ProtoEvent};
+use input_event::{Event, PointerEvent};
+use lan_mouse_proto::{Capabilities, Codes, Frame, Message, Position, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::{
@@ -25,6 +29,13 @@ use tokio_util::sync::CancellationToken;
 const SILENCE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 /// Emulation taking longer than this for a single event counts as hung.
 const EMULATION_TIMEOUT: Duration = Duration::from_millis(300);
+/// How often to send `Hello` again to a peer which has not replied to it. v0.11.0
+/// never does.
+const HELLO_RETRIES: u8 = 5;
+
+/// A connection which is in use is never quiet for this long, unless something got
+/// lost: every version sends a ping every 500ms.
+const PING_GAP: Duration = Duration::from_millis(700);
 
 /// emulation handling events received from a listener
 pub(crate) struct Emulation {
@@ -97,6 +108,9 @@ impl Emulation {
             emulation_proxy,
             request_rx,
             event_tx,
+            connections: HashMap::new(),
+            peers: HashMap::new(),
+            deliveries: vec![],
         };
         let task = spawn_local(emulation_task.run());
         Self {
@@ -140,57 +154,108 @@ impl Emulation {
     }
 }
 
+/// an accepted connection
+struct Connection {
+    fingerprint: String,
+    arrivals: Arrivals,
+    hello_retries: u8,
+    /// input of peers which support sessions
+    inbox: Inbox,
+    /// When a peer without sessions has left. Its input is late for a while.
+    ///
+    /// Not until it enters again: `Enter` may have overtaken `Leave`, or it was
+    /// lost and the peer took the reply to `Leave` for the one to `Enter`. It
+    /// captures input in both cases, and would never notice that we ignore it.
+    left: Option<Instant>,
+    superseded: Superseded,
+}
+
+/// Has the peer connected again after this connection?
+///
+/// Then what arrives here was usually delayed in the network. But a peer which
+/// knows several addresses of this device tries all of them at the same time,
+/// and does not necessarily use the one we accepted last. It keeps sending pings
+/// in that case, while what was delayed arrives at once or with gaps. Only a ping
+/// ends this state, so that no input takes effect by being late enough.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Superseded {
+    #[default]
+    No,
+    /// and nothing was heard since
+    Silent,
+    /// and something was heard since, without a gap from `first` to `last`
+    Heard { first: Instant, last: Instant },
+}
+
+impl Connection {
+    fn new(fingerprint: String) -> Self {
+        Self {
+            fingerprint,
+            arrivals: Default::default(),
+            hello_retries: HELLO_RETRIES,
+            inbox: Default::default(),
+            left: None,
+            superseded: Superseded::No,
+        }
+    }
+
+    /// Something was received. Returns whether it is late.
+    fn is_late(&mut self, message: &Message, now: Instant) -> bool {
+        let is_ping = matches!(message, Message::Event(ProtoEvent::Ping));
+        self.superseded = match self.superseded {
+            Superseded::No => Superseded::No,
+            Superseded::Heard { first, last } if now.saturating_duration_since(last) < PING_GAP => {
+                if is_ping && now.saturating_duration_since(first) >= LATE {
+                    Superseded::No
+                } else {
+                    Superseded::Heard { first, last: now }
+                }
+            }
+            // begins again after a gap
+            Superseded::Silent | Superseded::Heard { .. } => Superseded::Heard {
+                first: now,
+                last: now,
+            },
+        };
+        self.superseded != Superseded::No
+    }
+}
+
+fn hello() -> Message {
+    Message::Hello {
+        commit: local_commit(),
+        capabilities: Capabilities::ALL,
+    }
+}
+
 struct ListenTask {
     listener: LanMouseListener,
     emulation_proxy: EmulationProxy,
     request_rx: Receiver<EmulationRequest>,
     event_tx: Sender<EmulationEvent>,
+    connections: HashMap<SocketAddr, Connection>,
+    /// peers which were heard of recently
+    peers: HashMap<SocketAddr, PeerSilence>,
+    deliveries: Vec<Delivery>,
 }
 
 impl ListenTask {
     async fn run(mut self) {
         let mut interval = tokio::time::interval(SILENCE_CHECK_INTERVAL);
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut peers: HashMap<SocketAddr, PeerSilence> = HashMap::new();
         let mut rejected_connections = HashMap::new();
         loop {
             select! {
                 e = self.listener.next() => {match e {
-                    Some(ListenEvent::Msg { event, addr }) => {
-                        log::trace!("{event} <-<-<-<-<- {addr}");
-                        let now = Instant::now();
-                        peers.entry(addr).or_insert_with(|| PeerSilence::new(now)).heard(now);
-                        match event {
-                            ProtoEvent::Enter(pos) => {
-                                if let Some(fingerprint) = self.listener.get_certificate_fingerprint(addr).await {
-                                    log::info!("releasing capture: {addr} entered this device");
-                                    self.event_tx.send(EmulationEvent::ReleaseNotify).expect("channel closed");
-                                    self.listener.reply(addr, ProtoEvent::Ack(0)).await;
-                                    self.event_tx.send(EmulationEvent::Entered{addr, pos: to_ipc_pos(pos), fingerprint}).expect("channel closed");
-                                }
-                            }
-                            ProtoEvent::Leave(_) => {
-                                self.emulation_proxy.remove(addr);
-                                self.listener.reply(addr, ProtoEvent::Ack(0)).await;
-                            }
-                            ProtoEvent::Input(event) => self.emulation_proxy.consume(event, addr),
-                            ProtoEvent::Ping => self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.responsive())).await,
-                            // Peer's version handshake reply (or proactive Hello
-                            // from an older main build). We already sent our own
-                            // Hello on Accept, so record the peer's commit without
-                            // echoing again.
-                            ProtoEvent::Hello { commit } => {
-                                self.event_tx.send(EmulationEvent::PeerHello { addr, commit }).expect("channel closed");
-                            }
-                            _ => {}
-                        }
+                    Some(ListenEvent::Msg { message, addr, received }) => {
+                        self.handle_message(message, addr, received, Instant::now()).await;
                     }
-                    Some(ListenEvent::Accept { addr, fingerprint }) => {
-                        // Initiate the version handshake from the listen side: v0.11.0
-                        // connect-side receive_loop silently skips unknown EventType::Hello,
-                        // whereas v0.11.0 listeners would drop the connection (#559).
-                        self.listener.reply(addr, ProtoEvent::Hello { commit: local_commit() }).await;
-                        self.event_tx.send(EmulationEvent::Connected { addr, fingerprint }).expect("channel closed");
+                    Some(ListenEvent::Accept { addr, fingerprint }) => self.accept(addr, fingerprint).await,
+                    Some(ListenEvent::Closed { addr }) => {
+                        let connection = self.connections.remove(&addr);
+                        if connection.is_some_and(|mut c| c.inbox.close()) {
+                            self.emulation_proxy.remove(addr);
+                        }
                     }
                     Some(ListenEvent::Rejected { fingerprint }) => {
                         if rejected_connections.insert(fingerprint.clone(), Instant::now())
@@ -207,7 +272,11 @@ impl ListenTask {
                     // reenable emulation
                     EmulationRequest::Reenable => self.emulation_proxy.reenable(),
                     // notify the other end that we hit a barrier (should release capture)
-                    EmulationRequest::Release(addr) => self.listener.reply(addr, ProtoEvent::Leave(0)).await,
+                    EmulationRequest::Release(addr) => {
+                        // the pointer has arrived, it must not go on from here
+                        self.emulation_proxy.flush(addr);
+                        self.listener.reply(addr, ProtoEvent::Leave(0)).await
+                    }
                     EmulationRequest::ChangePort(port) => {
                         self.listener.request_port_change(port);
                         let result = self.listener.port_changed().await;
@@ -216,8 +285,15 @@ impl ListenTask {
                     EmulationRequest::Terminate => break,
                 },
                 _ = interval.tick() => {
+                    latency::report();
                     let now = Instant::now();
-                    peers.retain(|&addr, peer| match peer.check(now) {
+                    for (&addr, connection) in &mut self.connections {
+                        if connection.inbox.expire(now) {
+                            log::warn!("releasing keys: {addr} does not send input anymore!");
+                            self.emulation_proxy.remove(addr);
+                        }
+                    }
+                    self.peers.retain(|&addr, peer| match peer.check(now) {
                         None => true,
                         Some(SilenceAction::ReleaseKeys) => {
                             log::warn!("releasing keys: {addr} not responding!");
@@ -238,6 +314,171 @@ impl ListenTask {
         self.listener.terminate().await;
         self.emulation_proxy.terminate().await;
     }
+
+    async fn accept(&mut self, addr: SocketAddr, fingerprint: String) {
+        // The peer has reconnected, so nothing it held before is held anymore.
+        for (&old, connection) in &mut self.connections {
+            if connection.fingerprint == fingerprint {
+                connection.inbox.close();
+                connection.superseded = Superseded::Silent;
+                self.emulation_proxy.remove(old);
+            }
+        }
+        self.connections
+            .insert(addr, Connection::new(fingerprint.clone()));
+        // Initiate the version handshake from the listen side: v0.11.0
+        // connect-side receive_loop silently skips unknown EventType::Hello,
+        // whereas v0.11.0 listeners would drop the connection (#559).
+        self.listener.reply(addr, hello()).await;
+        self.event_tx
+            .send(EmulationEvent::Connected { addr, fingerprint })
+            .expect("channel closed");
+    }
+
+    async fn handle_message(
+        &mut self,
+        message: Message,
+        addr: SocketAddr,
+        received: Option<Instant>,
+        now: Instant,
+    ) {
+        log::trace!("{message:?} <-<-<-<-<- {addr}");
+        self.peers
+            .entry(addr)
+            .and_modify(|silence| silence.heard(now))
+            .or_insert_with(|| PeerSilence::new(now));
+        let Some(connection) = self.connections.get_mut(&addr) else {
+            return;
+        };
+        let late = connection.is_late(&message, now);
+        match message {
+            // A peer which still uses this connection has to release its capture.
+            Message::Frame(Frame {
+                session, sequence, ..
+            })
+            | Message::Held {
+                session, sequence, ..
+            } if late => self.listener.reply(addr, closed(session, sequence)).await,
+            Message::Frame(frame) => {
+                connection.arrivals.record(frame.sent, received);
+                let mut deliveries = std::mem::take(&mut self.deliveries);
+                let reply = connection.inbox.receive(frame, now, &mut deliveries);
+                if let Some(reply) = reply {
+                    self.listener.reply(addr, reply).await;
+                }
+                for Delivery { event, sent } in deliveries.drain(..) {
+                    let timing = Timing {
+                        sent: Some(sent),
+                        received,
+                    };
+                    self.handle_event(event, addr, timing).await;
+                }
+                // keep the allocation
+                self.deliveries = deliveries;
+            }
+            Message::Held {
+                session,
+                sequence,
+                codes,
+            } => {
+                let (reply, reconcile) = connection.inbox.held(session, sequence, now);
+                if reconcile {
+                    self.emulation_proxy.reconcile(addr, codes);
+                }
+                if let Some(reply) = reply {
+                    self.listener.reply(addr, reply).await;
+                }
+            }
+            // Peer's version handshake reply (or proactive Hello from an older
+            // main build). We already sent our own Hello on Accept, so record
+            // the peer's commit without echoing again.
+            Message::Hello { commit, .. } => {
+                connection.hello_retries = 0;
+                self.event_tx
+                    .send(EmulationEvent::PeerHello { addr, commit })
+                    .expect("channel closed");
+            }
+            Message::Event(ProtoEvent::Ping) => {
+                if connection.hello_retries > 0 {
+                    connection.hello_retries -= 1;
+                    self.listener.reply(addr, hello()).await;
+                }
+                // This also keeps older versions from capturing input for a
+                // connection on which we ignore it.
+                let responsive = !late && self.emulation_proxy.responsive();
+                self.listener
+                    .reply(addr, ProtoEvent::Pong(responsive))
+                    .await;
+            }
+            // A peer which has begun to use sessions never stops to do so. This
+            // was sent before, and must not affect the session.
+            Message::Event(_) if late || connection.inbox.used() => {}
+            // without sessions
+            Message::Event(event) => {
+                match event {
+                    ProtoEvent::Enter(_) => {
+                        connection.left = None;
+                        self.listener.reply(addr, ProtoEvent::Ack(0)).await;
+                    }
+                    ProtoEvent::Leave(_) => {
+                        connection.left = Some(now);
+                        self.listener.reply(addr, ProtoEvent::Ack(0)).await;
+                    }
+                    _ if connection
+                        .left
+                        .is_some_and(|left| now.saturating_duration_since(left) < LATE) =>
+                    {
+                        return;
+                    }
+                    _ => {}
+                }
+                let timing = Timing {
+                    sent: None,
+                    received,
+                };
+                self.handle_event(event, addr, timing).await;
+            }
+            // the peer has abandoned a session
+            Message::Received {
+                session,
+                sequence,
+                closed: true,
+            } => {
+                let (reply, ended) = connection.inbox.abandoned(session, sequence);
+                if ended {
+                    self.emulation_proxy.remove(addr);
+                }
+                self.listener.reply(addr, reply).await;
+            }
+            Message::Received { .. } => {}
+        }
+    }
+
+    /// An event which takes effect now.
+    async fn handle_event(&mut self, event: ProtoEvent, addr: SocketAddr, timing: Timing) {
+        match event {
+            ProtoEvent::Enter(pos) => {
+                let Some(connection) = self.connections.get(&addr) else {
+                    return;
+                };
+                log::info!("releasing capture: {addr} entered this device");
+                self.emulation_proxy.flush(addr);
+                self.event_tx
+                    .send(EmulationEvent::ReleaseNotify)
+                    .expect("channel closed");
+                self.event_tx
+                    .send(EmulationEvent::Entered {
+                        addr,
+                        pos: to_ipc_pos(pos),
+                        fingerprint: connection.fingerprint.clone(),
+                    })
+                    .expect("channel closed");
+            }
+            ProtoEvent::Leave(_) => self.emulation_proxy.remove(addr),
+            ProtoEvent::Input(event) => self.emulation_proxy.consume(event, addr, timing),
+            _ => {}
+        }
+    }
 }
 
 /// proxy handling the actual input emulation,
@@ -253,7 +494,11 @@ pub(crate) struct EmulationProxy {
 }
 
 enum ProxyRequest {
-    Input(Event, SocketAddr),
+    Input(Event, SocketAddr, Timing),
+    /// Release everything the peer does not hold.
+    Reconcile(SocketAddr, Codes),
+    /// The peer enters or is about to leave: do not hold back its motion.
+    Flush(SocketAddr),
     Remove(SocketAddr),
     Terminate,
     Reenable,
@@ -312,13 +557,25 @@ impl EmulationProxy {
         event
     }
 
-    fn consume(&self, event: Event, addr: SocketAddr) {
+    fn consume(&self, event: Event, addr: SocketAddr, timing: Timing) {
         // ignore events if emulation is currently disabled
         if self.emulation_active.get() {
             self.request_tx
-                .send(ProxyRequest::Input(event, addr))
+                .send(ProxyRequest::Input(event, addr, timing))
                 .expect("channel closed");
         }
+    }
+
+    fn reconcile(&self, addr: SocketAddr, held: Codes) {
+        self.request_tx
+            .send(ProxyRequest::Reconcile(addr, held))
+            .expect("channel closed");
+    }
+
+    fn flush(&self, addr: SocketAddr) {
+        self.request_tx
+            .send(ProxyRequest::Flush(addr))
+            .expect("channel closed");
     }
 
     fn remove(&self, addr: SocketAddr) {
@@ -375,8 +632,11 @@ impl EmulationTask {
                 match self.request_rx.recv().await.expect("channel closed") {
                     ProxyRequest::Reenable => break,
                     ProxyRequest::Terminate => return,
-                    ProxyRequest::Input(..) => { /* emulation inactive => ignore */ }
-                    ProxyRequest::Remove(..) => { /* emulation inactive => ignore */ }
+                    // emulation inactive => ignore
+                    ProxyRequest::Input(..)
+                    | ProxyRequest::Reconcile(..)
+                    | ProxyRequest::Flush(..)
+                    | ProxyRequest::Remove(..) => {}
                 }
             }
         }
@@ -426,10 +686,21 @@ impl EmulationTask {
         &mut self,
         emulation: &mut InputEmulation,
     ) -> Result<(), InputEmulationError> {
+        // Only one peer is paced at a time, usually there is no other. This is
+        // dropped with the session, so nothing is played after the end of it.
+        let mut paced: Option<(EmulationHandle, Pacer)> = None;
+        let mut events = vec![];
         loop {
+            let due = paced.as_ref().and_then(|(_, pacer)| pacer.due());
             tokio::select! {
+                _ = sleep_until(due) => {
+                    if let Some((handle, pacer)) = &mut paced {
+                        pacer.play(Instant::now(), &mut events);
+                        self.emulate(emulation, &mut events, *handle, pacer).await?;
+                    }
+                }
                 e = self.request_rx.recv() => match e.expect("channel closed") {
-                    ProxyRequest::Input(event, addr) => {
+                    ProxyRequest::Input(event, addr, timing) => {
                         let handle = match self.handles.get(&addr) {
                             Some(&handle) => handle,
                             None => {
@@ -440,13 +711,34 @@ impl EmulationTask {
                                 handle
                             }
                         };
-                        self.busy_since.set(Some(Instant::now()));
-                        let result = emulation.consume(event, handle).await;
-                        self.busy_since.set(None);
-                        result?;
+                        if let Some((previous, pacer)) = paced.as_mut().filter(|p| p.0 != handle) {
+                            pacer.flush(Instant::now(), &mut events);
+                            self.emulate(emulation, &mut events, *previous, pacer).await?;
+                            paced = None;
+                        }
+                        let (_, pacer) = paced.get_or_insert_with(|| (handle, Pacer::default()));
+                        pacer.push(event, timing, Instant::now(), &mut events);
+                        if !matches!(event, Event::Pointer(PointerEvent::Motion { .. })) {
+                            latency::record(Stage::ReceiveToEmulate, timing.received);
+                        }
+                        self.emulate(emulation, &mut events, handle, pacer).await?;
                     },
-                    ProxyRequest::Remove(addr) => {
-                        if let Some(handle) = self.handles.remove(&addr) {
+                    ProxyRequest::Reconcile(addr, held) => {
+                        if let Some(&handle) = self.handles.get(&addr) {
+                            emulation.release_except(handle, |code| held.contains(code)).await?;
+                        }
+                    }
+                    request @ (ProxyRequest::Flush(addr) | ProxyRequest::Remove(addr)) => {
+                        emulation.resync();
+                        let Some(&handle) = self.handles.get(&addr) else {
+                            continue;
+                        };
+                        if let Some((_, pacer)) = paced.as_mut().filter(|p| p.0 == handle) {
+                            pacer.flush(Instant::now(), &mut events);
+                            self.emulate(emulation, &mut events, handle, pacer).await?;
+                        }
+                        if matches!(request, ProxyRequest::Remove(_)) {
+                            self.handles.remove(&addr);
                             emulation.destroy(handle).await;
                         }
                     }
@@ -455,6 +747,28 @@ impl EmulationTask {
                 },
             }
         }
+    }
+
+    /// Emulate `events`, which came from `pacer`.
+    async fn emulate(
+        &self,
+        emulation: &mut InputEmulation,
+        events: &mut Vec<Event>,
+        handle: EmulationHandle,
+        pacer: &mut Pacer,
+    ) -> Result<(), InputEmulationError> {
+        while let Some(received) = pacer.completed() {
+            latency::record(Stage::ReceiveToEmulate, Some(received));
+        }
+        for event in events.drain(..) {
+            self.busy_since.set(Some(Instant::now()));
+            let start = latency::start();
+            let result = emulation.consume(event, handle).await;
+            latency::record(Stage::Emulate, start);
+            self.busy_since.set(None);
+            result?;
+        }
+        Ok(())
     }
 }
 
@@ -471,7 +785,9 @@ async fn wait_for_termination(rx: &mut Receiver<ProxyRequest>) {
     loop {
         match rx.recv().await.expect("channel closed") {
             ProxyRequest::Terminate => return,
-            ProxyRequest::Input(_, _) => continue,
+            ProxyRequest::Input(..) | ProxyRequest::Reconcile(..) | ProxyRequest::Flush(_) => {
+                continue;
+            }
             ProxyRequest::Remove(_) => continue,
             ProxyRequest::Reenable => continue,
         }
@@ -496,5 +812,382 @@ impl<T> Drop for DropGuard<T> {
         self.tx
             .send(self.on_drop.take().expect("item"))
             .expect("channel closed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{listen::tests::received, session::Outbox};
+    use futures::FutureExt;
+    use input_event::KeyboardEvent;
+    use std::future::Future;
+    use tokio::task::LocalSet;
+    use webrtc_util::{Conn, conn::conn_pipe::pipe};
+
+    const MS: Duration = Duration::from_millis(1);
+    const ENTER: Message = Message::Event(ProtoEvent::Enter(Position::Left));
+    const LEAVE: Message = Message::Event(ProtoEvent::Leave(0));
+    const PING: Message = Message::Event(ProtoEvent::Ping);
+    const ACK: Message = Message::Event(ProtoEvent::Ack(0));
+
+    type ArcConn = Arc<dyn Conn + Send + Sync>;
+
+    fn key(state: u8) -> Event {
+        Event::Keyboard(KeyboardEvent::Key {
+            time: 0,
+            key: 30,
+            state,
+        })
+    }
+
+    fn input(state: u8) -> Message {
+        Message::Event(ProtoEvent::Input(key(state)))
+    }
+
+    fn pong(alive: bool) -> Message {
+        Message::Event(ProtoEvent::Pong(alive))
+    }
+
+    /// what the emulation is asked to do
+    #[derive(Debug, PartialEq)]
+    enum Request {
+        Input(Event),
+        Remove,
+    }
+
+    /// The real task, without a network and with nothing behind the proxy.
+    struct Test {
+        task: ListenTask,
+        requests: Receiver<ProxyRequest>,
+        events: Receiver<EmulationEvent>,
+        start: Instant,
+        /// two connections of the same peer
+        addrs: [SocketAddr; 2],
+        peers: [ArcConn; 2],
+        _request_tx: Sender<EmulationRequest>,
+        _proxy_event_tx: Sender<EmulationEvent>,
+    }
+
+    impl Test {
+        /// The first connection is accepted.
+        async fn new() -> Self {
+            let addrs = [1, 2].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+            let mut conns = vec![];
+            let peers = addrs.map(|addr| {
+                let (conn, peer) = pipe();
+                conns.push((addr, Arc::new(conn) as ArcConn));
+                Arc::new(peer) as ArcConn
+            });
+            let (request_tx, requests) = channel();
+            let (_proxy_event_tx, event_rx) = channel();
+            let (event_tx, events) = channel();
+            let (_request_tx, request_rx) = channel();
+            let mut test = Self {
+                task: ListenTask {
+                    listener: LanMouseListener::without_network(conns),
+                    emulation_proxy: EmulationProxy {
+                        emulation_active: Rc::new(Cell::new(true)),
+                        busy_since: Default::default(),
+                        exit_requested: Default::default(),
+                        request_tx,
+                        event_rx,
+                        task: spawn_local(async {}),
+                    },
+                    request_rx,
+                    event_tx,
+                    connections: HashMap::new(),
+                    peers: HashMap::new(),
+                    deliveries: vec![],
+                },
+                requests,
+                events,
+                start: Instant::now(),
+                addrs,
+                peers,
+                _request_tx,
+                _proxy_event_tx,
+            };
+            test.accept(0).await;
+            // it has answered `Hello`, so that is not repeated
+            let hello = Message::Hello {
+                commit: *b"01234567",
+                capabilities: Capabilities::NONE,
+            };
+            assert_eq!(test.send(0, 0, hello).await, []);
+            test
+        }
+
+        async fn accept(&mut self, connection: usize) {
+            let addr = self.addrs[connection];
+            self.task.accept(addr, "fingerprint".to_owned()).await;
+            assert_eq!(received(&self.peers[connection]), [hello()]);
+        }
+
+        /// Returns the replies.
+        async fn send(&mut self, ms: u32, connection: usize, message: Message) -> Vec<Message> {
+            let addr = self.addrs[connection];
+            let now = self.start + MS * ms;
+            self.task.handle_message(message, addr, None, now).await;
+            received(&self.peers[connection])
+        }
+
+        /// what the emulation was asked to do since the last time
+        fn requests(&mut self) -> Vec<Request> {
+            let mut requests = vec![];
+            while let Some(Some(request)) = self.requests.recv().now_or_never() {
+                match request {
+                    ProxyRequest::Input(event, ..) => requests.push(Request::Input(event)),
+                    ProxyRequest::Remove(_) => requests.push(Request::Remove),
+                    _ => {}
+                }
+            }
+            requests
+        }
+
+        /// whether a peer has entered since the last time
+        fn entered(&mut self) -> bool {
+            let mut entered = false;
+            while let Some(Some(event)) = self.events.recv().now_or_never() {
+                entered |= matches!(event, EmulationEvent::Entered { .. });
+            }
+            entered
+        }
+    }
+
+    fn run(test: impl Future<Output = ()>) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(LocalSet::new().run_until(test));
+    }
+
+    /// The sender captures input after each of these, because it has received an
+    /// `Ack` after sending `Enter`.
+    #[test]
+    fn input_of_older_versions_is_not_ignored_for_long() {
+        run(async {
+            for messages in [
+                // the second `Enter` has overtaken `Leave`
+                vec![ENTER, input(1), input(0), ENTER, LEAVE],
+                // the second `Enter` was lost, and the reply to `Leave` was late
+                vec![ENTER, input(1), input(0), LEAVE],
+            ] {
+                let mut test = Test::new().await;
+                for message in messages {
+                    let replies = test.send(0, 0, message).await;
+                    let acked = matches!(message, ENTER | LEAVE);
+                    assert_eq!(replies, if acked { vec![ACK] } else { vec![] });
+                }
+                test.requests();
+                // this could still be from before `Leave`
+                test.send(299, 0, input(1)).await;
+                assert_eq!(test.requests(), []);
+                test.send(300, 0, input(1)).await;
+                assert_eq!(test.requests(), [Request::Input(key(1))]);
+            }
+        });
+    }
+
+    #[test]
+    fn older_versions_can_enter_again_at_once() {
+        run(async {
+            let mut test = Test::new().await;
+            for message in [ENTER, LEAVE, ENTER, input(1)] {
+                test.send(0, 0, message).await;
+            }
+            assert_eq!(test.requests(), [Request::Remove, Request::Input(key(1))]);
+        });
+    }
+
+    #[test]
+    fn late_input_on_an_old_connection_is_ignored() {
+        run(async {
+            let mut test = Test::new().await;
+            // so this connection has seen a session which is over
+            let now = test.start;
+            let (mut outbox, enter) = Outbox::enter(4, Position::Left, now, 0);
+            test.send(0, 0, Message::Frame(enter)).await;
+            for frame in outbox.leave(now, 0) {
+                test.send(0, 0, Message::Frame(frame)).await;
+            }
+            assert!(test.entered());
+            test.requests();
+
+            test.accept(1).await;
+            assert_eq!(test.requests(), [Request::Remove]);
+
+            let (mut outbox, enter) = Outbox::enter(5, Position::Left, now, 0);
+            let press = outbox.input(key(1), now, 0).expect("frame");
+            // however long it took
+            for (ms, frame) in [(2_000, enter), (2_001, press)] {
+                let replies = test.send(ms, 0, Message::Frame(frame)).await;
+                assert_eq!(replies, [closed(5, frame.sequence)]);
+            }
+            let replies = test.send(2_002, 0, outbox.held()).await;
+            assert_eq!(replies, [closed(5, 2)]);
+            assert_eq!(test.requests(), []);
+            assert!(!test.entered());
+
+            // the new connection works
+            let (_, enter) = Outbox::enter(6, Position::Left, now, 0);
+            test.send(2_003, 1, Message::Frame(enter)).await;
+            assert!(test.entered());
+        });
+    }
+
+    #[test]
+    fn late_input_of_older_versions_on_an_old_connection_is_ignored() {
+        run(async {
+            let mut test = Test::new().await;
+            for message in [ENTER, input(1)] {
+                test.send(0, 0, message).await;
+            }
+            test.entered();
+            test.requests();
+            test.accept(1).await;
+            // releases the key
+            assert_eq!(test.requests(), [Request::Remove]);
+            for message in [ENTER, input(1), LEAVE] {
+                assert_eq!(test.send(1, 0, message).await, []);
+            }
+            assert_eq!(test.requests(), []);
+            assert!(!test.entered());
+        });
+    }
+
+    #[test]
+    fn late_messages_with_gaps_do_not_make_an_old_connection_work() {
+        run(async {
+            // when something arrives before the input
+            for pings in [
+                &[0][..],
+                &[1_700],
+                // regular, but the input comes instead of the next one
+                &[1_500, 1_750],
+                // the gap does not count
+                &[0, 1_990, 1_999],
+            ] {
+                for sessions in [false, true] {
+                    let mut test = Test::new().await;
+                    let now = test.start;
+                    test.accept(1).await;
+                    test.requests();
+                    for &ms in pings {
+                        assert_eq!(test.send(ms, 0, PING).await, [pong(false)]);
+                    }
+                    let (mut outbox, enter) = Outbox::enter(5, Position::Left, now, 0);
+                    let press = outbox.input(key(1), now, 0).expect("frame");
+                    let messages = match sessions {
+                        true => [Message::Frame(enter), Message::Frame(press), outbox.held()],
+                        false => [ENTER, input(1), input(0)],
+                    };
+                    for message in messages {
+                        let replies = test.send(2_000, 0, message).await;
+                        assert_eq!(replies.is_empty(), !sessions, "{replies:?}");
+                    }
+                    assert_eq!(test.requests(), [], "{pings:?} {sessions}");
+                    assert!(!test.entered());
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn connection_works_again_with_the_pings_of_every_version() {
+        run(async {
+            // when pings arrive, the last one has to be enough
+            for pings in [
+                // idle, and v0.11.0 and v0.12.0 always
+                vec![0, 500],
+                // as late as it gets
+                vec![0, 595],
+                // one was lost
+                vec![0, 1_000, 1_500],
+                // b2ee547 and this version while they capture input
+                vec![0, 100, 200, 300],
+            ] {
+                // with and without input in between
+                for capturing in [false, true] {
+                    let mut test = Test::new().await;
+                    test.accept(1).await;
+                    test.requests();
+                    let (last, before) = pings.split_last().expect("pings");
+                    for &ms in before {
+                        // so the sender releases its capture
+                        assert_eq!(test.send(ms, 0, PING).await, [pong(false)]);
+                        if capturing {
+                            assert_eq!(test.send(ms + 1, 0, input(1)).await, []);
+                        }
+                    }
+                    assert_eq!(test.requests(), []);
+                    assert_eq!(test.send(*last, 0, PING).await, [pong(true)], "{pings:?}");
+                    assert_eq!(test.send(last + 1, 0, ENTER).await, [ACK]);
+                    test.send(last + 2, 0, input(1)).await;
+                    assert_eq!(test.requests(), [Request::Input(key(1))]);
+                }
+            }
+        });
+    }
+
+    /// A peer may use another connection than the one which was accepted last.
+    #[test]
+    fn older_connection_which_is_still_used_works_again() {
+        run(async {
+            let mut test = Test::new().await;
+            test.accept(1).await;
+            // it is told not to capture anything in the meantime
+            assert_eq!(test.send(0, 0, PING).await, [pong(false)]);
+            assert_eq!(test.send(299, 0, PING).await, [pong(false)]);
+            assert_eq!(test.send(500, 0, PING).await, [pong(true)]);
+            test.requests();
+            assert_eq!(test.send(501, 0, ENTER).await, [ACK]);
+            test.send(502, 0, input(1)).await;
+            assert_eq!(test.requests(), [Request::Input(key(1))]);
+        });
+    }
+
+    #[test]
+    fn late_messages_in_the_old_format_do_not_affect_a_session() {
+        run(async {
+            for late in [ENTER, LEAVE, input(1)] {
+                let mut test = Test::new().await;
+                let now = test.start;
+                let (mut outbox, enter) = Outbox::enter(1, Position::Left, now, 0);
+                let press = outbox.input(key(1), now, 0).expect("frame");
+                for frame in [enter, press] {
+                    test.send(0, 0, Message::Frame(frame)).await;
+                }
+                assert_eq!(test.requests(), [Request::Input(key(1))]);
+
+                assert_eq!(test.send(10, 0, late).await, []);
+                assert_eq!(test.requests(), []);
+                // the session goes on
+                assert_eq!(test.send(20, 0, outbox.held()).await, []);
+                let release = outbox.input(key(0), now, 0).expect("frame");
+                test.send(30, 0, Message::Frame(release)).await;
+                assert_eq!(test.requests(), [Request::Input(key(0))]);
+            }
+        });
+    }
+
+    #[test]
+    fn abandoned_session_releases_everything_once() {
+        run(async {
+            let mut test = Test::new().await;
+            let now = test.start;
+            let (mut outbox, enter) = Outbox::enter(1, Position::Left, now, 0);
+            let press = outbox.input(key(1), now, 0).expect("frame");
+            for frame in [enter, press] {
+                test.send(0, 0, Message::Frame(frame)).await;
+            }
+            test.requests();
+            let abandon = outbox.abandon(now);
+            assert_eq!(test.send(10, 0, abandon).await, [closed(1, 2)]);
+            assert_eq!(test.requests(), [Request::Remove]);
+            assert_eq!(test.send(20, 0, abandon).await, [closed(1, 2)]);
+            assert_eq!(test.requests(), []);
+        });
     }
 }

@@ -2,7 +2,7 @@ use super::{
     Capture, CaptureError, CaptureEvent, Position,
     error::MacosCaptureCreationError,
     gate::{
-        Cursor, Failure, Gate, Held, POSITIONS, Producer, QUEUE_CAPACITY, Queued,
+        Consumer, Cursor, Failure, Gate, Held, POSITIONS, Producer, QUEUE_CAPACITY,
         WATCHDOG_INTERVAL_MS,
     },
     tap_health::{Health, Probe, Verdict},
@@ -44,7 +44,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::mpsc::{self, Receiver};
+use tokio::sync::mpsc;
 
 /// how often the event tap thread checks on the tap
 const HEALTH_INTERVAL: Duration = Duration::from_millis(100);
@@ -265,10 +265,11 @@ fn get_events(
             }
 
             // check if pressed or released
-            let state = if depressed > *modifier_state { 1 } else { 0 };
+            let changed = if depressed > *modifier_state { 1 } else { 0 };
             *modifier_state = depressed;
 
             if let Ok(key) = map_key(ev) {
+                let state = modifier_key_state(key, cg_flags).map_or(changed, u8::from);
                 let key_event = CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key {
                     time: 0,
                     key,
@@ -410,6 +411,30 @@ fn get_events(
         _ => (),
     }
     Ok(())
+}
+
+/// Whether a modifier key is down. The usual flags only tell that one of the two
+/// keys of a kind is, so that pressing the second one would look like a release.
+/// `None` if `key` is not such a key or the event does not say which one it is,
+/// which may be the case if a program created it.
+fn modifier_key_state(key: u32, flags: CGEventFlags) -> Option<bool> {
+    use scancode::Linux::*;
+    // device-dependent bits: this key, both keys (IOLLEvent.h)
+    let (bit, keys, kind) = match scancode::Linux::try_from(key).ok()? {
+        KeyLeftCtrl => (0x0001, 0x2001, CGEventFlags::CGEventFlagControl),
+        KeyRightCtrl => (0x2000, 0x2001, CGEventFlags::CGEventFlagControl),
+        KeyLeftShift => (0x0002, 0x0006, CGEventFlags::CGEventFlagShift),
+        KeyRightShift => (0x0004, 0x0006, CGEventFlags::CGEventFlagShift),
+        KeyLeftMeta => (0x0008, 0x0018, CGEventFlags::CGEventFlagCommand),
+        KeyRightMeta => (0x0010, 0x0018, CGEventFlags::CGEventFlagCommand),
+        KeyLeftAlt => (0x0020, 0x0060, CGEventFlags::CGEventFlagAlternate),
+        KeyRightAlt => (0x0040, 0x0060, CGEventFlags::CGEventFlagAlternate),
+        _ => return None,
+    };
+    if !flags.contains(kind) {
+        return Some(false);
+    }
+    (flags.bits() & keys != 0).then_some(flags.bits() & bit != 0)
 }
 
 /// The event tap callback. Local input waits for this to return, so nothing in
@@ -694,7 +719,7 @@ extern "C" fn display_reconfiguration_callback(_display: u32, flags: u32, user_i
 
 pub struct MacOSInputCapture {
     gate: Arc<Gate>,
-    event_rx: Receiver<Queued>,
+    consumer: Consumer,
     shutdown: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -721,7 +746,7 @@ impl MacOSInputCapture {
         log::info!("Enabling CGEvent tap");
         let mut capture = Self {
             gate: gate.clone(),
-            event_rx,
+            consumer: Consumer::new(event_rx),
             shutdown: shutdown.clone(),
             threads: vec![],
         };
@@ -829,6 +854,14 @@ impl Capture for MacOSInputCapture {
     fn set_release_bind(&mut self, keys: &[scancode::Linux]) {
         self.gate.set_release_bind(keys.iter().map(|&k| k as u32));
     }
+
+    fn measure(&mut self, measure: bool) {
+        self.gate.measure(measure);
+    }
+
+    fn captured_at(&self) -> Option<Instant> {
+        self.consumer.captured_at
+    }
 }
 
 impl Stream for MacOSInputCapture {
@@ -836,7 +869,7 @@ impl Stream for MacOSInputCapture {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
-        let item = ready!(this.gate.poll(cx, &mut this.event_rx));
+        let item = ready!(this.gate.poll(cx, &mut this.consumer));
         Poll::Ready(item.map(|r| {
             r.map_err(|failure| match failure {
                 Failure::TapDisabled => CaptureError::EventTapDisabled,
@@ -935,5 +968,27 @@ bitflags! {
         const Mod3Mask = (1<<5);
         const Mod4Mask = (1<<6);
         const Mod5Mask = (1<<7);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_modifier_keys_of_a_kind_are_told_apart() {
+        const LEFT: u32 = scancode::Linux::KeyLeftShift as u32;
+        const RIGHT: u32 = scancode::Linux::KeyRightShift as u32;
+        let shift = CGEventFlags::CGEventFlagShift.bits();
+        let state = |key, bits| modifier_key_state(key, CGEventFlags::from_bits_retain(bits));
+        // left pressed, right pressed, left released, right released
+        assert_eq!(state(LEFT, shift | 2), Some(true));
+        assert_eq!(state(RIGHT, shift | 6), Some(true));
+        assert_eq!(state(LEFT, shift | 4), Some(false));
+        assert_eq!(state(RIGHT, 0), Some(false));
+        // unknown which one it is
+        assert_eq!(state(LEFT, shift), None);
+        assert_eq!(state(scancode::Linux::KeyCapsLock as u32, shift | 2), None);
+        assert_eq!(state(scancode::Linux::KeyA as u32, 0), None);
     }
 }

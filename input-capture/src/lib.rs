@@ -4,6 +4,7 @@ use std::{
     mem::swap,
     sync::{Arc, Mutex},
     task::{Poll, ready},
+    time::Instant,
 };
 
 use async_trait::async_trait;
@@ -227,6 +228,18 @@ impl InputCapture {
         self.capture.set_release_bind(keys);
     }
 
+    /// Whether to remember when events are captured, for
+    /// [`InputCapture::captured_at`].
+    pub fn measure(&mut self, measure: bool) {
+        self.capture.measure(measure);
+    }
+
+    /// When the last event returned by this stream was intercepted. Only known
+    /// on macOS and if requested by [`InputCapture::measure`].
+    pub fn captured_at(&self) -> Option<Instant> {
+        self.capture.captured_at()
+    }
+
     /// Drain and return every key the capture has forwarded as
     /// down-but-not-up. The caller is expected to synthesize key-up
     /// events to the remote peer for each — otherwise the peer
@@ -374,6 +387,14 @@ trait Capture: Stream<Item = Result<(Position, CaptureEvent), CaptureError>> + U
 
     /// see [`InputCapture::set_release_bind`]
     fn set_release_bind(&mut self, _keys: &[scancode::Linux]) {}
+
+    /// see [`InputCapture::measure`]
+    fn measure(&mut self, _measure: bool) {}
+
+    /// see [`InputCapture::captured_at`]
+    fn captured_at(&self) -> Option<Instant> {
+        None
+    }
 }
 
 async fn create_backend(

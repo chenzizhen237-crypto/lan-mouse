@@ -109,7 +109,7 @@ fn round_trip_edge_values() {
         pointer(PointerEvent::Motion {
             time: u32::MAX,
             dx: f64::MAX,
-            dy: f64::NEG_INFINITY,
+            dy: f64::MIN,
         }),
         pointer(PointerEvent::Motion {
             time: 0,
@@ -119,7 +119,7 @@ fn round_trip_edge_values() {
         pointer(PointerEvent::Axis {
             time: 0,
             axis: u8::MAX,
-            value: f64::INFINITY,
+            value: f64::MAX,
         }),
         pointer(PointerEvent::AxisDiscrete120 {
             axis: 1,
@@ -175,6 +175,32 @@ fn round_trip_preserves_float_bits() {
     };
     assert_eq!(dx.to_bits(), (-0.0f64).to_bits());
     assert_eq!(dy.to_bits(), 1);
+}
+
+#[test]
+fn rejects_values_which_are_not_finite() {
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        for event in [
+            PointerEvent::Motion {
+                time: 0,
+                dx: value,
+                dy: 0.,
+            },
+            PointerEvent::Motion {
+                time: 0,
+                dx: 0.,
+                dy: value,
+            },
+            PointerEvent::Axis {
+                time: 0,
+                axis: 0,
+                value,
+            },
+        ] {
+            let result = decode(&encode(pointer(event)));
+            assert!(matches!(result, Err(ProtocolError::NotFinite)), "{event:?}");
+        }
+    }
 }
 
 #[test]
