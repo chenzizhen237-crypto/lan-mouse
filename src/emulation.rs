@@ -33,6 +33,10 @@ const EMULATION_TIMEOUT: Duration = Duration::from_millis(300);
 /// never does.
 const HELLO_RETRIES: u8 = 5;
 
+/// A connection which is in use is never quiet for this long, unless something got
+/// lost: every version sends a ping every 500ms.
+const PING_GAP: Duration = Duration::from_millis(700);
+
 /// emulation handling events received from a listener
 pub(crate) struct Emulation {
     task: JoinHandle<()>,
@@ -170,16 +174,17 @@ struct Connection {
 ///
 /// Then what arrives here was usually delayed in the network. But a peer which
 /// knows several addresses of this device tries all of them at the same time,
-/// and does not necessarily use the one we accepted last. It keeps sending in
-/// that case, while what was delayed arrives at once.
+/// and does not necessarily use the one we accepted last. It keeps sending pings
+/// in that case, while what was delayed arrives at once or with gaps. Only a ping
+/// ends this state, so that no input takes effect by being late enough.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Superseded {
     #[default]
     No,
     /// and nothing was heard since
     Silent,
-    /// and something was heard since, first at this time
-    HeardAt(Instant),
+    /// and something was heard since, without a gap from `first` to `last`
+    Heard { first: Instant, last: Instant },
 }
 
 impl Connection {
@@ -195,13 +200,22 @@ impl Connection {
     }
 
     /// Something was received. Returns whether it is late.
-    fn is_late(&mut self, now: Instant) -> bool {
+    fn is_late(&mut self, message: &Message, now: Instant) -> bool {
+        let is_ping = matches!(message, Message::Event(ProtoEvent::Ping));
         self.superseded = match self.superseded {
-            Superseded::Silent => Superseded::HeardAt(now),
-            Superseded::HeardAt(first) if now.saturating_duration_since(first) >= LATE => {
-                Superseded::No
+            Superseded::No => Superseded::No,
+            Superseded::Heard { first, last } if now.saturating_duration_since(last) < PING_GAP => {
+                if is_ping && now.saturating_duration_since(first) >= LATE {
+                    Superseded::No
+                } else {
+                    Superseded::Heard { first, last: now }
+                }
             }
-            superseded => superseded,
+            // begins again after a gap
+            Superseded::Silent | Superseded::Heard { .. } => Superseded::Heard {
+                first: now,
+                last: now,
+            },
         };
         self.superseded != Superseded::No
     }
@@ -336,7 +350,7 @@ impl ListenTask {
         let Some(connection) = self.connections.get_mut(&addr) else {
             return;
         };
-        let late = connection.is_late(now);
+        let late = connection.is_late(&message, now);
         match message {
             // A peer which still uses this connection has to release its capture.
             Message::Frame(Frame {
@@ -1040,6 +1054,80 @@ mod tests {
             }
             assert_eq!(test.requests(), []);
             assert!(!test.entered());
+        });
+    }
+
+    #[test]
+    fn late_messages_with_gaps_do_not_make_an_old_connection_work() {
+        run(async {
+            // when something arrives before the input
+            for pings in [
+                &[0][..],
+                &[1_700],
+                // regular, but the input comes instead of the next one
+                &[1_500, 1_750],
+                // the gap does not count
+                &[0, 1_990, 1_999],
+            ] {
+                for sessions in [false, true] {
+                    let mut test = Test::new().await;
+                    let now = test.start;
+                    test.accept(1).await;
+                    test.requests();
+                    for &ms in pings {
+                        assert_eq!(test.send(ms, 0, PING).await, [pong(false)]);
+                    }
+                    let (mut outbox, enter) = Outbox::enter(5, Position::Left, now, 0);
+                    let press = outbox.input(key(1), now, 0).expect("frame");
+                    let messages = match sessions {
+                        true => [Message::Frame(enter), Message::Frame(press), outbox.held()],
+                        false => [ENTER, input(1), input(0)],
+                    };
+                    for message in messages {
+                        let replies = test.send(2_000, 0, message).await;
+                        assert_eq!(replies.is_empty(), !sessions, "{replies:?}");
+                    }
+                    assert_eq!(test.requests(), [], "{pings:?} {sessions}");
+                    assert!(!test.entered());
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn connection_works_again_with_the_pings_of_every_version() {
+        run(async {
+            // when pings arrive, the last one has to be enough
+            for pings in [
+                // idle, and v0.11.0 and v0.12.0 always
+                vec![0, 500],
+                // as late as it gets
+                vec![0, 595],
+                // one was lost
+                vec![0, 1_000, 1_500],
+                // b2ee547 and this version while they capture input
+                vec![0, 100, 200, 300],
+            ] {
+                // with and without input in between
+                for capturing in [false, true] {
+                    let mut test = Test::new().await;
+                    test.accept(1).await;
+                    test.requests();
+                    let (last, before) = pings.split_last().expect("pings");
+                    for &ms in before {
+                        // so the sender releases its capture
+                        assert_eq!(test.send(ms, 0, PING).await, [pong(false)]);
+                        if capturing {
+                            assert_eq!(test.send(ms + 1, 0, input(1)).await, []);
+                        }
+                    }
+                    assert_eq!(test.requests(), []);
+                    assert_eq!(test.send(*last, 0, PING).await, [pong(true)], "{pings:?}");
+                    assert_eq!(test.send(last + 1, 0, ENTER).await, [ACK]);
+                    test.send(last + 2, 0, input(1)).await;
+                    assert_eq!(test.requests(), [Request::Input(key(1))]);
+                }
+            }
         });
     }
 

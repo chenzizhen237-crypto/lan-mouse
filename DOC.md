@@ -95,8 +95,8 @@ enters the other device and ends when it leaves.
 - If the other device does not respond, or if input was not acknowledged 300ms after leaving, the session is abandoned:
   the other device releases everything, but nothing else takes effect anymore.
 - A session belongs to the connection it began on. When a device connects again, its older connections are not used until
-  something arrives on them for 300ms: what was delayed in the network arrives at once, but a device with several
-  addresses may still be using one of them.
+  pings have kept arriving on them for 300ms: what was delayed in the network does not arrive regularly, but a device with
+  several addresses may still be using one of them.
 
 See `lan-mouse-proto/src/message.rs` for the format and `src/session.rs` for both ends.
 

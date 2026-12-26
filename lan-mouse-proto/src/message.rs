@@ -43,6 +43,12 @@
 //!        | ----- Received(5, closed) -----------> |
 //! ```
 //!
+//! Once the connect side has sent a [`Frame`], it never goes back to sending
+//! `Enter`, `Leave` or input without one on the same connection. The listen side
+//! ignores that as a late leftover from before the first session, without a reply
+//! or a time limit. So a version which wants to stop using sessions has to
+//! connect again, otherwise its user captures input which has no effect.
+//!
 //! New kinds of events can be added to [`ProtoEvent`] and sent in frames, if
 //! there is another capability for them.
 
