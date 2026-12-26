@@ -59,13 +59,16 @@ mod tests {
     /// Its status if it exits within `timeout` after SIGINT, otherwise it is
     /// killed.
     fn interrupt(mut child: Child, timeout: Duration) -> Option<ExitStatus> {
-        // SAFETY: not waited for yet, so the pid is still its own
-        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
         let deadline = Instant::now() + timeout;
         while Instant::now() < deadline {
             if let Some(status) = child.try_wait().unwrap() {
                 return Some(status);
             }
+            // Repeated, because macOS assigns a signal which all threads block to
+            // the main thread. In the test program below only another thread
+            // unblocks them, so it would never get one that arrived too early.
+            // SAFETY: not waited for yet, so the pid is still its own
+            unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) };
             thread::sleep(Duration::from_millis(10));
         }
         child.kill().unwrap();
