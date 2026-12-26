@@ -278,6 +278,7 @@ impl Service {
         for handle in active {
             self.activate_client(handle);
         }
+        self.place_displaced();
 
         #[cfg(windows)]
         let close_requested = crate::close_request::listen()?;
@@ -539,6 +540,7 @@ impl Service {
             }
             self.notify_frontend(FrontendEvent::Created(handle, c, s));
         }
+        self.place_displaced();
         let release_bind = self.config.release_bind();
         self.capture.set_release_bind(release_bind);
         let authorized_keys = self.config.authorized_fingerprints();
@@ -824,6 +826,7 @@ impl Service {
     fn set_client_active(&mut self, handle: ClientHandle, active: bool) {
         if active {
             self.activate_client(handle);
+            self.place_displaced();
         } else {
             self.deactivate_client(handle);
         }
@@ -922,6 +925,7 @@ impl Service {
         if self.client_manager.set_pos(handle, pos) {
             self.deactivate_client(handle);
             self.activate_client(handle);
+            self.place_displaced();
         }
         self.broadcast_client(handle);
     }
@@ -933,19 +937,35 @@ impl Service {
             .flatten();
         match put {
             Some(Put { pos, .. }) if self.displays.is_empty() => self.update_pos(handle, pos),
-            Some(Put { place, pos, rooms }) => {
-                for (other, room) in rooms {
-                    if self.client_manager.set_room(other, room) && other != handle {
-                        self.broadcast_client(other);
-                    }
-                }
-                // The capture finds out in `arrange`. It must not be created again for
-                // this, because that would end the connection.
-                self.client_manager.set_place(handle, Some(place));
-                self.client_manager.set_pos(handle, pos);
-                self.broadcast_client(handle);
-            }
+            Some(put) => self.put_client(handle, put),
             None => self.broadcast_client(handle),
+        }
+    }
+
+    fn put_client(&mut self, handle: ClientHandle, Put { place, pos, rooms }: Put) {
+        for (other, room) in rooms {
+            if self.client_manager.set_room(other, room) && other != handle {
+                self.broadcast_client(other);
+            }
+        }
+        // The capture finds out in `arrange`. It must not be created again for this,
+        // because that would end the connection.
+        self.client_manager.set_place(handle, Some(place));
+        self.client_manager.set_pos(handle, pos);
+        self.broadcast_client(handle);
+    }
+
+    /// Clients were switched on. If another one does not fit on its side anymore, it
+    /// stays reachable where it is shown now. Without knowing our displays, there is
+    /// only one client on each side.
+    fn place_displaced(&mut self) {
+        if self.displays.is_empty() {
+            return;
+        }
+        let clients = self.client_manager.get_client_states();
+        for (handle, put) in arrangement::displaced(&self.displays, &clients) {
+            log::info!("no space for client {handle} on its side ({})", put.pos);
+            self.put_client(handle, put);
         }
     }
 

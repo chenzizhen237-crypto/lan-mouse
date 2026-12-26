@@ -87,12 +87,12 @@ pub(crate) fn grow(ours: &[Rect], clients: &mut [Client]) -> Vec<(ClientHandle, 
     grown
 }
 
-/// what changes when the user puts a client somewhere
+/// what changes when a client is put somewhere
 #[derive(Debug, PartialEq)]
 pub(crate) struct Put {
     pub(crate) place: Point,
     pub(crate) pos: Position,
-    /// the space of all clients
+    /// the space of all clients for which it changes
     pub(crate) rooms: Vec<(ClientHandle, (i32, i32))>,
 }
 
@@ -112,6 +112,22 @@ pub(crate) fn put(
         pos: blocks[i].side,
         rooms: rooms.map(|((h, ..), block)| (*h, block.room)).collect(),
     })
+}
+
+/// The clients which need a place because of others on their side, see
+/// [`layout::displaced`].
+pub(crate) fn displaced(ours: &[Rect], clients: &[Client]) -> Vec<(ClientHandle, Put)> {
+    let displaced = layout::displaced(ours, &blocks(clients)).into_iter();
+    let displaced = displaced.map(|(i, rect)| {
+        let handle = clients[i].0;
+        let put = Put {
+            place: rect.origin(),
+            pos: layout::side_of(ours, &rect),
+            rooms: vec![(handle, rect.size())],
+        };
+        (handle, put)
+    });
+    displaced.collect()
 }
 
 /// a device which is connected to this one
@@ -177,9 +193,11 @@ fn route(ours: &[Rect], config: &ClientConfig, state: &ClientState, placed: &Rec
     let whole = config.place.is_none();
     // Even without a place of its own, a client is found where the frontend shows it if
     // there are others on that side. If there is no space, it may be shown elsewhere,
-    // but nothing leads there: the user has only chosen this side.
+    // but nothing leads there: the user has only chosen this side, and that is the
+    // outermost edge. See [`displaced`] for those which would not be reached.
+    let outermost = (config.pos, layout::outermost(ours, config.pos));
     let stretches = link.stretches().iter();
-    let barriers = barriers(stretches.filter(|s| !whole || s.side == config.pos));
+    let barriers = barriers(stretches.filter(|s| !whole || (s.side, s.at) == outermost));
     let link = match whole {
         true => Link::whole(ours, theirs, config.pos),
         false => link,
@@ -345,6 +363,58 @@ mod tests {
                     assert_eq!(route.edge.whole, Some(pos));
                     assert!(route.edge.barriers.iter().all(|b| b.pos == pos));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn client_which_only_has_a_side_is_behind_the_outermost_edge() {
+        // the nearest place on the left is beside the portrait display
+        let ours = [Rect::new(0, 0, 1512, 982), Rect::new(36, -2560, 1440, 2560)];
+        let mut client = client(0, Position::Left, None, &[]);
+        let edge = |client: &Client| {
+            let clients = std::slice::from_ref(client);
+            super::routes(&ours, clients, &[]).remove(0).1.edge
+        };
+        let whole = edge(&client);
+        assert_eq!(whole.whole, Some(input_capture::Position::Left));
+        assert_eq!(whole.barriers, []);
+        // but the user can put it there
+        client.1.place = Some(Point { x: -1884, y: -1329 });
+        assert_eq!(edge(&client).barriers[0].at, 36);
+    }
+
+    #[test]
+    fn switching_a_client_on_never_hides_another_one() {
+        let laptop = Rect::new(0, 0, 1512, 982);
+        let portrait = Rect::new(36, -2560, 1440, 2560);
+        for ours in [&[laptop][..], &[laptop, portrait]] {
+            for pos in [
+                Position::Left,
+                Position::Right,
+                Position::Top,
+                Position::Bottom,
+            ] {
+                let mut clients = [client(0, pos, None, &[]), client(1, pos, None, &[])];
+                // nothing changes for a single one
+                clients[0].2.active = false;
+                assert_eq!(displaced(ours, &clients), []);
+                clients[0].2.active = true;
+                let shown = layout::arrange(ours, &blocks(&clients));
+                let displaced = displaced(ours, &clients);
+                assert!(!displaced.is_empty(), "{pos}");
+                for (handle, put) in displaced {
+                    let (_, config, state) = &mut clients[handle as usize];
+                    assert_eq!(put.rooms.len(), 1);
+                    (config.place, config.pos) = (Some(put.place), put.pos);
+                    state.room = Some(put.rooms[0].1);
+                }
+                // where they are shown is where they are reached
+                assert_eq!(layout::arrange(ours, &blocks(&clients)), shown);
+                for (handle, route) in super::routes(ours, &clients, &[]) {
+                    assert!(!route.edge.barriers.is_empty(), "{pos} {handle}");
+                }
+                assert_eq!(super::displaced(ours, &clients), []);
             }
         }
     }

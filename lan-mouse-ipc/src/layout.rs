@@ -270,8 +270,36 @@ fn within(ours: &[Rect], room: &Rect, block: &Block) -> Rect {
     Rect::new(x, y, width, height)
 }
 
+/// where the outermost edge on this side is
+pub fn outermost(ours: &[Rect], side: Position) -> i32 {
+    bounds(ours).unwrap_or_default().edge(side)
+}
+
+/// The blocks which need a place of their own, and where that is. One without a place is
+/// behind the whole outermost edge of its side. If another one is there too, both have
+/// to touch it. A block which does not fit there anymore is shown elsewhere, but nothing
+/// would lead to it.
+pub fn displaced(ours: &[Rect], blocks: &[Block]) -> Vec<(usize, Rect)> {
+    let shown = arrange(ours, blocks);
+    let touches_side = |i: usize, side| {
+        let at = outermost(ours, side);
+        ours.iter()
+            .any(|d| d.edge(side) == at && d.touch(side, &shown[i]).is_some())
+    };
+    let on = || (0..blocks.len()).filter(|&i| blocks[i].active);
+    on().filter(|&i| {
+        let side = blocks[i].side;
+        let mut others = on().filter(|&j| j != i);
+        blocks[i].place.is_none()
+            && !touches_side(i, side)
+            && others.any(|j| blocks[j].side == side || touches_side(j, side))
+    })
+    .map(|i| (i, shown[i]))
+    .collect()
+}
+
 /// The room this block should get because it has grown, `None` if it does not need any
-/// or if something else is there. Nothing which matters to the others changes by this.
+/// or if something else is there, switched on or off. Nothing changes for the others.
 /// It keeps all the space it had. If there is not enough on one side of that, it also
 /// grows to the other side, as little as possible.
 pub fn grown(ours: &[Rect], blocks: &[Block], i: usize) -> Option<(i32, i32)> {
@@ -288,11 +316,7 @@ pub fn grown(ours: &[Rect], blocks: &[Block], i: usize) -> Option<(i32, i32)> {
     blocks[i].room = size;
     let after = rooms(ours, &blocks);
     let stays = common_part(&before[i], &after[i]) == Some(before[i]);
-    let mut others = blocks.iter().enumerate().filter(|&(j, _)| j != i);
-    let unchanged = others.all(|(j, other)| {
-        // what is switched off has to make room for what is on
-        before[j] == after[j] || (blocks[i].active && !other.active)
-    });
+    let unchanged = (0..blocks.len()).all(|j| j == i || before[j] == after[j]);
     (stays && unchanged).then_some(size)
 }
 

@@ -258,14 +258,52 @@ fn block_grows_where_it_stands_and_only_into_free_space() {
     // it is smaller than its room, or there is none for it
     assert_eq!(grown(&[LAPTOP], &blocks, 1), None);
     assert_eq!(grown(&[LAPTOP], &blocks, 4), None);
-    // what is off makes room
-    blocks[2].active = false;
+    // it does not matter what is on
     blocks[0].size = (900, 600);
-    assert_eq!(grown(&[LAPTOP], &blocks, 0), Some((900, 600)));
-    // but does not take any
-    blocks[0].active = false;
-    blocks[2].active = true;
-    assert_eq!(grown(&[LAPTOP], &blocks, 0), None);
+    for on in [[true, false], [false, true], [false, false]] {
+        [blocks[0].active, blocks[2].active] = on;
+        assert_eq!(grown(&[LAPTOP], &blocks, 0), None);
+    }
+}
+
+#[test]
+fn block_which_is_off_keeps_its_place_while_another_one_grows() {
+    let laptop = Rect::new(0, 0, 1512, 982);
+    let mut blocks = [
+        block((900, 500), Some(p(1512, 0)), Right),
+        block((900, 500), Some(p(1512, 500)), Right),
+    ];
+    let before = arrange(&[laptop], &blocks);
+    blocks[1].active = false;
+    blocks[0].size = (900, 2000);
+    if let Some(room) = grown(&[laptop], &blocks, 0) {
+        blocks[0].room = room;
+    }
+    blocks[1].active = true;
+    assert_eq!(arrange(&[laptop], &blocks), before);
+}
+
+#[test]
+fn block_which_does_not_fit_on_its_side_needs_a_place() {
+    let laptop = Rect::new(0, 0, 1512, 982);
+    let old = block(ASSUMED_SIZE, None, Right);
+    let above = Rect::new(-408, -1080, 1920, 1080);
+    assert_eq!(displaced(&[laptop], &[old]), []);
+    assert_eq!(displaced(&[laptop], &[old, old]), [(1, above)]);
+    // if there is space for both, nothing has to change
+    let small = block((400, 300), None, Right);
+    assert_eq!(displaced(&[laptop], &[small, small]), []);
+    // one which has a place takes the whole side
+    let placed = block(ASSUMED_SIZE, Some(p(1512, 0)), Right);
+    let needed = displaced(&[laptop], &[old, placed]);
+    assert_eq!(needed.len(), 1);
+    assert_eq!(needed[0].0, 0);
+    // what is off neither needs a place nor takes one
+    let off = Block {
+        active: false,
+        ..old
+    };
+    assert_eq!(displaced(&[laptop], &[off, old, off]), []);
 }
 
 #[test]

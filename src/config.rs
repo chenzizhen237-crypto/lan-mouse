@@ -347,6 +347,39 @@ impl Drop for Writer {
     }
 }
 
+/// Keeps a config which cannot be loaded, because of a typo for instance, before it is
+/// replaced. Older backups stay.
+fn back_up_unreadable(path: &Path) -> io::Result<()> {
+    match ConfigToml::new(path) {
+        Ok(_) => return Ok(()),
+        Err(ConfigError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => {}
+    }
+    let content = fs::read(path)?;
+    let permissions = fs::metadata(path)?.permissions();
+    let mut n = 1;
+    loop {
+        let mut backup = path.as_os_str().to_owned();
+        backup.push(format!(".bak{n}"));
+        match File::options().write(true).create_new(true).open(&backup) {
+            Ok(mut file) => {
+                let written = file
+                    .set_permissions(permissions)
+                    .and_then(|()| file.write_all(&content))
+                    .and_then(|()| file.sync_all());
+                match written {
+                    Ok(()) => log::warn!("the config could not be read, it is now {backup:?}"),
+                    Err(_) => drop(fs::remove_file(&backup)),
+                }
+                return written;
+            }
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+            Err(_) if fs::read(&backup).is_ok_and(|old| old == content) => return Ok(()),
+            Err(_) => n += 1,
+        }
+    }
+}
+
 /// Replaces the file at once, so that a crash leaves either the old or the new one.
 fn replace(path: &Path, content: &str) -> io::Result<()> {
     if let Some(dir) = path.parent() {
@@ -364,6 +397,7 @@ fn replace(path: &Path, content: &str) -> io::Result<()> {
         file.write_all(content.as_bytes())?;
         file.sync_all()?;
         drop(file);
+        back_up_unreadable(&path)?;
         fs::rename(&new, &path)
     })();
     if written.is_err() {
@@ -999,6 +1033,62 @@ mod tests {
         ] {
             assert!(!may_change(kind, CONFIG_FILE_NAME), "{kind:?}");
         }
+    }
+
+    #[test]
+    fn unreadable_config_is_kept_when_it_is_replaced() {
+        with_config("backup", ONE_CLIENT, |open| {
+            let mut config = open();
+            let path = config.config_path().to_owned();
+            let mut save = |port| {
+                config.set_port(port);
+                config.write_back();
+                config.flush();
+                assert_eq!(open().port(), port);
+            };
+            let backups = || {
+                let names = (1..).map(|n| path.with_file_name(format!("config.toml.bak{n}")));
+                let backups = names.map_while(|name| fs::read(name).ok());
+                backups.collect::<Vec<_>>()
+            };
+            // a typo, a wrong value, not even text
+            let broken: [&[u8]; 3] = [b"port = 50 00\n", b"port = \"a\"\n", b"\xff\xfe"];
+            save(5001);
+            assert!(backups().is_empty());
+            for (i, content) in broken.into_iter().enumerate() {
+                fs::write(&path, content).unwrap();
+                save(5002);
+                assert_eq!(backups(), broken[..=i]);
+                save(5003);
+            }
+            // the same one again
+            fs::write(&path, broken[2]).unwrap();
+            save(5004);
+            assert_eq!(backups(), broken);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_config_is_not_replaced_without_a_backup() {
+        use std::os::unix::fs::PermissionsExt;
+        with_config("no-backup", ONE_CLIENT, |open| {
+            let config = open();
+            let path = config.config_path();
+            let broken = "port = 50 00\n";
+            fs::write(path, broken).unwrap();
+            // a backup is as private as the config
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+            back_up_unreadable(path).unwrap();
+            let backup = path.with_file_name("config.toml.bak1");
+            let mode = fs::metadata(&backup).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            // something which cannot be read at all
+            fs::remove_file(path).unwrap();
+            fs::create_dir(path).unwrap();
+            assert!(replace(path, ONE_CLIENT).is_err());
+            assert!(path.is_dir());
+        });
     }
 
     #[cfg(unix)]
