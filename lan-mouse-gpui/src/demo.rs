@@ -14,6 +14,7 @@ use gpui_kit::*;
 use lan_mouse_ipc::{
     ClientConfig, ClientHandle, ClientState, DEFAULT_PORT, DEFAULT_RELEASE_BIND, FrontendEvent,
     FrontendRequest, Position, Status,
+    layout::{self, ASSUMED_SIZE, Block, Point, Rect},
 };
 
 use crate::{
@@ -174,6 +175,8 @@ struct Fake {
     trusted: std::collections::HashMap<String, String>,
     active: Option<ClientHandle>,
     capture: Status,
+    /// those of this device
+    displays: Vec<Rect>,
 }
 
 fn service(screen: &str) -> async_channel::Receiver<LinkEvent> {
@@ -239,6 +242,33 @@ impl Fake {
             clients.insert(0, desktop);
             clients.insert(STUDIO_HANDLE, studio);
         }
+        let place = |client: Option<&mut (ClientConfig, ClientState)>, x, y, displays: &[Rect]| {
+            if let Some((config, state)) = client {
+                config.place = Some(Point { x, y });
+                state.displays = displays.to_vec();
+            }
+        };
+        const LAPTOP: Rect = Rect::new(0, 0, 1512, 982);
+        const DESK: Rect = Rect::new(0, 0, 2560, 1440);
+        let mut displays = vec![LAPTOP];
+        match screen {
+            // two displays here, and studio in the corner between them
+            "displays" => {
+                displays.push(Rect::new(-400, -1440, 2560, 1440));
+                let pair = [DESK, Rect::new(2560, 200, 1080, 1920)];
+                place(clients.get_mut(&STUDIO_HANDLE), 1512, 0, &pair);
+                place(clients.get_mut(&0), -1920, -300, &[]);
+            }
+            // both at the same side
+            "side" => {
+                place(clients.get_mut(&STUDIO_HANDLE), 1512, -900, &[DESK]);
+                let desktop = clients.get_mut(&0);
+                place(desktop, 1512, 540, &[Rect::new(0, 0, 1920, 1080)]);
+            }
+            // an older service, or a system on which they are not known
+            "unknown" => displays.clear(),
+            _ => place(clients.get_mut(&STUDIO_HANDLE), 1512, -300, &[DESK]),
+        }
         if screen == "many" {
             for i in 0..12 {
                 let pos = match i {
@@ -259,6 +289,7 @@ impl Fake {
             } else {
                 Status::Enabled
             },
+            displays,
         }
     }
 
@@ -278,8 +309,34 @@ impl Fake {
             FrontendEvent::PublicKeyFingerprint(OWN.into()),
             FrontendEvent::AuthorizedUpdated(self.trusted.clone()),
             FrontendEvent::ActiveClient(self.active),
+            FrontendEvent::Displays(self.displays.clone()),
+            // the last one: then everything is known
             FrontendEvent::ReleaseBind(DEFAULT_RELEASE_BIND.to_vec()),
         ]
+    }
+
+    /// Puts a device at the nearest place that is free, like the service.
+    fn place(&mut self, handle: ClientHandle, wish: Point) -> Vec<FrontendEvent> {
+        let size = |state: &ClientState| {
+            layout::bounds(&state.displays).map_or(ASSUMED_SIZE, |bounds| bounds.size())
+        };
+        let blocks = self.clients.values().map(|(config, state)| Block {
+            size: size(state),
+            place: config.place,
+            side: config.pos,
+        });
+        let blocks: Vec<_> = blocks.collect();
+        let places = layout::arrange(&self.displays, &blocks);
+        let others = self.clients.keys().zip(places);
+        let others: Vec<_> = others
+            .filter_map(|(&h, place)| (h != handle).then_some(place))
+            .collect();
+        let displays = self.displays.clone();
+        self.update(handle, |config, state| {
+            let place = layout::settle(&displays, &others, size(state), wish, None);
+            config.place = Some(place.origin());
+            config.pos = layout::side_of(&displays, &place);
+        })
     }
 
     fn update(
@@ -296,8 +353,11 @@ impl Fake {
         }
     }
 
-    /// Only one device can be on at each side.
+    /// Only one device can be on at each side, if there are only sides.
     fn switch_off_others(&mut self, handle: ClientHandle) -> Vec<FrontendEvent> {
+        if !self.displays.is_empty() {
+            return vec![];
+        }
         let pos = match self.clients.get(&handle) {
             Some((config, state)) if state.active => config.pos,
             _ => return vec![],
@@ -341,6 +401,7 @@ impl Fake {
                 events.extend(self.switch_off_others(handle));
                 events
             }
+            UpdatePlace(handle, place) => self.place(handle, place),
             UpdateFixIps(handle, ips) => self.update(handle, |config, state| {
                 state.ips = ips.iter().copied().collect();
                 config.fix_ips = ips;

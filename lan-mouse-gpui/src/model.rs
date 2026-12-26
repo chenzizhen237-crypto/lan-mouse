@@ -10,6 +10,7 @@ use std::{
 
 use lan_mouse_ipc::{
     ClientConfig, ClientHandle, ClientState, FrontendEvent, FrontendRequest, Position,
+    layout::{self, ASSUMED_SIZE, Block, Point, Rect},
 };
 
 use crate::{
@@ -24,6 +25,8 @@ const CONNECT_GRACE: Duration = Duration::from_secs(2);
 /// How long to wait for the service before it is considered stopped. This is
 /// longer than the watchdog waits before it starts a new one.
 const RESTART_TIME: Duration = Duration::from_secs(15);
+/// how far an arrow key moves a device
+const NUDGE: i32 = 40;
 /// how long a peer the user did not trust is not asked about again
 const DISMISS_TIME: Duration = Duration::from_secs(60);
 
@@ -308,6 +311,9 @@ pub struct Model {
     /// the list of devices is known
     synced: bool,
     pub devices: BTreeMap<ClientHandle, Device>,
+    /// The displays of this device, empty if the service does not know them. Then
+    /// there are only whole sides, with one device that is on at each.
+    displays: Vec<Rect>,
     selected: Option<ClientHandle>,
     pub control: Control,
     /// `None` if the service does not report it
@@ -345,6 +351,7 @@ impl Model {
             service: Service::Connecting(now),
             synced: false,
             devices: Default::default(),
+            displays: vec![],
             selected: None,
             control: Default::default(),
             release_bind: None,
@@ -496,7 +503,7 @@ impl Model {
                 self.control = handle.map_or(Control::Local, Control::Device);
             }
             FrontendEvent::ReleaseBind(keys) => self.release_bind = Some(keys),
-            FrontendEvent::Displays(_) => {}
+            FrontendEvent::Displays(displays) => self.displays = displays,
         }
         effects
     }
@@ -791,6 +798,99 @@ impl Model {
         })
     }
 
+    // ---- the arrangement ----
+
+    /// The displays of this device, or one of the usual shape if they are not known.
+    pub fn screens(&self) -> Vec<Rect> {
+        match self.displays[..] {
+            [] => vec![Rect::new(0, 0, ASSUMED_SIZE.0, ASSUMED_SIZE.1)],
+            _ => self.displays.clone(),
+        }
+    }
+
+    /// Where the devices stand. The service comes to the same result.
+    pub fn arrangement(&self) -> BTreeMap<ClientHandle, Rect> {
+        self.arrange(|_, device| device.config.pos)
+    }
+
+    fn arrange(
+        &self,
+        side: impl Fn(ClientHandle, &Device) -> Position,
+    ) -> BTreeMap<ClientHandle, Rect> {
+        let blocks = self.devices.iter().map(|(&handle, device)| Block {
+            size: layout::bounds(&device.state.displays).map_or(ASSUMED_SIZE, |b| b.size()),
+            place: device.config.place,
+            side: side(handle, device),
+        });
+        let blocks: Vec<_> = blocks.collect();
+        let places = layout::arrange(&self.screens(), &blocks);
+        self.devices.keys().copied().zip(places).collect()
+    }
+
+    pub fn side(&self, place: &Rect) -> Position {
+        layout::side_of(&self.screens(), place)
+    }
+
+    /// Whether a device is reached from anywhere on its side: nobody has placed it,
+    /// or the service does not know the displays on both ends.
+    pub fn whole_side(&self, handle: ClientHandle) -> bool {
+        self.displays.is_empty()
+            || self.devices.get(&handle).is_none_or(|device| {
+                device.config.place.is_none() || device.state.displays.is_empty()
+            })
+    }
+
+    /// Where a device ends up if it is dropped at `wish`. Within `pull`, it is
+    /// aligned with something else.
+    pub fn landing(&self, handle: ClientHandle, wish: Point, pull: i32) -> Option<Rect> {
+        let mut others = self.arrangement();
+        let size = others.remove(&handle)?.size();
+        if self.displays.is_empty() {
+            let side = self.side(&layout::snap(&self.screens(), &[], size, wish, 0));
+            let moved = self.sides_after(handle, side);
+            let side = |h, device: &Device| {
+                let moved = moved.iter().find(|(moved, _)| *moved == h);
+                moved.map_or(device.config.pos, |(_, side)| *side)
+            };
+            return self.arrange(side).remove(&handle);
+        }
+        let others: Vec<_> = others.into_values().collect();
+        Some(layout::snap(&self.screens(), &others, size, wish, pull))
+    }
+
+    /// Puts a device where [`Self::landing`] says.
+    pub fn put_device(&mut self, handle: ClientHandle, place: Rect) -> Vec<Effect> {
+        let pos = self.side(&place);
+        if self.displays.is_empty() {
+            return self.move_device(handle, pos);
+        }
+        if self.service != Service::Connected || self.arrangement().get(&handle) == Some(&place) {
+            return vec![];
+        }
+        let Some(device) = self.devices.get_mut(&handle) else {
+            return vec![];
+        };
+        // do not wait for the answer, so that it does not jump back until then
+        device.config.place = Some(place.origin());
+        device.config.pos = pos;
+        let request = FrontendRequest::UpdatePlace(handle, place.origin());
+        vec![Effect::Request(request)]
+    }
+
+    /// Moves a device a bit, around corners and past others if necessary.
+    pub fn nudge_device(&mut self, handle: ClientHandle, to: Position) -> Vec<Effect> {
+        if self.displays.is_empty() {
+            return self.move_device(handle, to);
+        }
+        let mut others = self.arrangement();
+        let Some(place) = others.remove(&handle) else {
+            return vec![];
+        };
+        let others: Vec<_> = others.into_values().collect();
+        let place = layout::nudge(&self.displays, &others, place, to, NUDGE);
+        self.put_device(handle, place)
+    }
+
     /// The device that is switched on at a side. The service allows one.
     fn active_at(&self, pos: Position, except: ClientHandle) -> Option<ClientHandle> {
         self.devices
@@ -799,25 +899,33 @@ impl Model {
             .map(|(&h, _)| h)
     }
 
-    /// Moves a device to another side. If both devices are on, the one that is
+    /// The new sides if a device is moved. If both devices are on, the one that is
     /// there takes the place of the moved one; the service would switch it off.
-    pub fn move_device(&mut self, handle: ClientHandle, pos: Position) -> Vec<Effect> {
+    fn sides_after(&self, handle: ClientHandle, pos: Position) -> Vec<(ClientHandle, Position)> {
+        let device = self.devices.get(&handle);
+        let swapped = device
+            .filter(|device| device.state.active && device.config.pos != pos)
+            .and_then(|device| Some((self.active_at(pos, handle)?, device.config.pos)));
+        swapped.into_iter().chain([(handle, pos)]).collect()
+    }
+
+    /// Moves a device to another side, if there are only sides.
+    fn move_device(&mut self, handle: ClientHandle, pos: Position) -> Vec<Effect> {
         let Some(device) = self.devices.get(&handle) else {
             return vec![];
         };
-        let old = device.config.pos;
-        if old == pos || self.service != Service::Connected {
+        if device.config.pos == pos || self.service != Service::Connected {
             return vec![];
         }
-        let requests = match self.active_at(pos, handle) {
-            Some(other) if device.state.active => vec![
-                // this switches off the moved device, which is still there
-                FrontendRequest::UpdatePosition(other, old),
-                FrontendRequest::UpdatePosition(handle, pos),
-                FrontendRequest::Activate(handle, true),
-            ],
-            _ => vec![FrontendRequest::UpdatePosition(handle, pos)],
-        };
+        let sides = self.sides_after(handle, pos);
+        let mut requests: Vec<_> = sides
+            .iter()
+            .map(|&(handle, pos)| FrontendRequest::UpdatePosition(handle, pos))
+            .collect();
+        if sides.len() > 1 {
+            // the first one has switched off the moved device, which was still there
+            requests.push(FrontendRequest::Activate(handle, true));
+        }
         requests.into_iter().map(Effect::Request).collect()
     }
 
@@ -826,7 +934,7 @@ impl Model {
             return vec![];
         };
         let mut effects = vec![Effect::Request(FrontendRequest::Activate(handle, active))];
-        if active {
+        if active && self.displays.is_empty() {
             if let Some(other) = self.active_at(device.config.pos, handle) {
                 effects.push(Effect::Toast(Toast::SwitchedOff(self.name(other))));
             }
@@ -854,17 +962,33 @@ impl Model {
             }),
             Effect::Request(FrontendRequest::UpdatePort(handle, device.port)),
         ];
-        let free = [Right, Left, Top, Bottom]
-            .into_iter()
-            .find(|&pos| self.active_at(pos, handle).is_none());
-        effects.push(Effect::Request(FrontendRequest::UpdatePosition(
-            handle,
-            free.unwrap_or(Right),
-        )));
-        effects.push(match free {
-            Some(_) => Effect::Request(FrontendRequest::Activate(handle, true)),
-            None => Effect::Toast(Toast::AddedSwitchedOff),
+        let sides = [Right, Left, Top, Bottom];
+        if self.displays.is_empty() {
+            let mut sides = sides.into_iter();
+            let free = sides.find(|&pos| self.active_at(pos, handle).is_none());
+            effects.push(Effect::Request(FrontendRequest::UpdatePosition(
+                handle,
+                free.unwrap_or(Right),
+            )));
+            effects.push(match free {
+                Some(_) => Effect::Request(FrontendRequest::Activate(handle, true)),
+                None => Effect::Toast(Toast::AddedSwitchedOff),
+            });
+            return effects;
+        }
+        let mut others = self.arrangement();
+        others.remove(&handle);
+        let taken: Vec<_> = others.values().map(|place| self.side(place)).collect();
+        let free = sides.into_iter().find(|side| !taken.contains(side));
+        let places = self.arrange(|h, device| match h == handle {
+            true => free.unwrap_or(Right),
+            false => device.config.pos,
         });
+        if let Some(place) = places.get(&handle) {
+            let request = FrontendRequest::UpdatePlace(handle, place.origin());
+            effects.push(Effect::Request(request));
+        }
+        effects.push(Effect::Request(FrontendRequest::Activate(handle, true)));
         effects
     }
 

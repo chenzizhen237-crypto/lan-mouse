@@ -331,7 +331,14 @@ pub fn snap(ours: &[Rect], others: &[Rect], size: (i32, i32), wish: Point, pull:
         .chain(others)
         .flat_map(|other| {
             let (from, to) = other.along(along);
-            [from - start, to - end, (from + to - start - end) / 2]
+            // aligned, centred, or right beside another block
+            [
+                from - start,
+                to - end,
+                (from + to - start - end) / 2,
+                to - start,
+                from - end,
+            ]
         })
         .filter(|delta| delta.abs() <= pull)
         .collect();

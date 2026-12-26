@@ -497,6 +497,10 @@ port = 4242
 
 Where `left` can be either `left`, `right`, `top` or `bottom`.
 
+On macOS, the displays of the other device can be dragged to where they stand next to your own ones. This is saved as
+`place` (and their sizes as `displays`), and takes precedence over `position`: the pointer then only crosses where the
+displays touch.
+
 ## Roadmap
 - [x] Graphical frontend (gtk + libadwaita)
 - [x] respect xdg-config-home for config file location.

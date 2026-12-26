@@ -1,240 +1,174 @@
-//! Where the device cards are on the desk. This device is in the middle and
-//! every other one on the side where the cursor leaves the screen.
+//! How the arrangement of the displays is shown: everything to the same scale and
+//! as large as there is space for. Where they stand is up to [`lan_mouse_ipc::layout`].
 
-use lan_mouse_ipc::Position;
+use lan_mouse_ipc::layout::{Point, Rect, bounds};
 
-pub const GAP: f32 = 8.;
-/// the side of the card is rounded down to whole pixels
-const MARGIN: f32 = 16.;
-const MAX_WIDTH: f32 = 176.;
-/// cards in a row above and below this device
-const COLUMNS: usize = 3;
+/// Space around everything, which also makes it possible to drop something there.
+const MARGIN: f32 = 32.;
+/// the longest edge of a display, if there is a lot of space
+const MAX_EDGE: f32 = 280.;
 
-/// How much of a device a card has space for.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum CardSize {
-    /// icon above name and status
-    Full,
-    /// the same with less space around it
-    Small,
-    /// icon next to name and status
-    Flat,
-    /// icon next to the name
-    Line,
-}
-
-impl CardSize {
-    const ALL: [Self; 4] = [Self::Full, Self::Small, Self::Flat, Self::Line];
-
-    fn height(self) -> f32 {
-        match self {
-            Self::Full => 110.,
-            Self::Small => 86.,
-            Self::Flat => 52.,
-            Self::Line => 36.,
-        }
-    }
-}
-
+/// an area of the window
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Rect {
+pub struct Area {
     pub x: f32,
     pub y: f32,
     pub width: f32,
     pub height: f32,
 }
 
-impl Rect {
-    pub fn center(&self) -> (f32, f32) {
-        (self.x + self.width / 2., self.y + self.height / 2.)
-    }
+/// Converts between the coordinates of the displays and those of the window.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fit {
+    scale: f32,
+    /// where the origin of the displays is
+    x: f32,
+    y: f32,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct Desk {
-    pub card: CardSize,
-    /// this device
-    pub local: Rect,
-    /// in the order of the positions given to [`desk`]
-    pub devices: Vec<Rect>,
-    /// larger than the available height if the cards need to be scrolled
-    pub height: f32,
-}
-
-/// Arranges one card per entry of `positions` around this device.
-pub fn desk(width: f32, height: f32, positions: &[Position]) -> Desk {
-    let count = |pos| positions.iter().filter(|&&p| p == pos).count();
-    let rows_above = count(Position::Top).div_ceil(COLUMNS);
-    let rows_below = count(Position::Bottom).div_ceil(COLUMNS);
-    let rows_beside = count(Position::Left).max(count(Position::Right)).max(1);
-    let rows = rows_above + rows_beside + rows_below;
-
-    // the margin shrinks a bit in a narrow window, as the cards need the space
-    let margin = if width < 3. * MAX_WIDTH + 2. * GAP + 2. * MARGIN {
-        12.
-    } else {
-        MARGIN
-    };
-    let card_width = ((width - 2. * margin - 2. * GAP) / 3.)
-        .floor()
-        .clamp(60., MAX_WIDTH);
-    let stack = |rows: usize, card: CardSize| rows as f32 * (card.height() + GAP) - GAP;
-    let largest = if card_width < 160. {
-        CardSize::Small
-    } else {
-        CardSize::Full
-    };
-    let card = CardSize::ALL
-        .into_iter()
-        .skip_while(|&card| card.height() > largest.height())
-        .find(|&card| stack(rows, card) <= height - 2. * margin)
-        .unwrap_or(CardSize::Line);
-    let card_height = card.height();
-    let step = card_height + GAP;
-    let height = height.max(stack(rows, card) + 2. * margin);
-
-    // keep this device in the middle as long as nothing is cut off
-    let above = rows_above as f32 * step;
-    let beside = stack(rows_beside, card);
-    let below = rows_below as f32 * step;
-    let band = ((height - beside) / 2.)
-        .min(height - margin - below - beside)
-        .max(margin + above)
-        .floor();
-    let center = (width / 2.).floor();
-    let rect = |x: f32, y: f32| Rect {
-        x: (x - card_width / 2.).floor(),
-        y: y.floor(),
-        width: card_width,
-        height: card_height,
-    };
-
-    let mut placed = [0usize; 4];
-    let devices = positions
-        .iter()
-        .map(|&pos| {
-            let i = placed[pos as usize];
-            placed[pos as usize] += 1;
-            let total = count(pos);
-            // cards of the last row are centered
-            let column = |i: usize| {
-                let in_row = (total - i / COLUMNS * COLUMNS).min(COLUMNS);
-                (i % COLUMNS) as f32 - (in_row - 1) as f32 / 2.
-            };
-            let beside_y = |i: usize| band + (beside - stack(total, card)) / 2. + i as f32 * step;
-            let column_x = |i: usize| center + column(i) * (card_width + GAP);
-            match pos {
-                Position::Left => rect(center - card_width - GAP, beside_y(i)),
-                Position::Right => rect(center + card_width + GAP, beside_y(i)),
-                Position::Top => rect(column_x(i), band - (i / COLUMNS + 1) as f32 * step),
-                Position::Bottom => rect(
-                    column_x(i),
-                    band + beside + GAP + (i / COLUMNS) as f32 * step,
-                ),
-            }
-        })
-        .collect();
-    Desk {
-        card,
-        local: rect(center, band + (beside - card_height) / 2.),
-        devices,
-        height,
-    }
-}
-
-/// The side of this device that is closest to a point, for dropping a card.
-pub fn side_at(local: &Rect, x: f32, y: f32) -> Position {
-    let (cx, cy) = local.center();
-    let (dx, dy) = ((x - cx) / local.width, (y - cy) / local.height);
-    if dx.abs() >= dy.abs() {
-        if dx < 0. {
-            Position::Left
-        } else {
-            Position::Right
+impl Fit {
+    /// Shows all of `rects` in the middle of the available space.
+    pub fn new(width: f32, height: f32, rects: &[Rect]) -> Self {
+        let all = bounds(rects).unwrap_or(Rect::new(0, 0, 1, 1));
+        let longest = rects.iter().map(|r| r.width.max(r.height)).max();
+        let along = |space: f32, length: i32| (space - 2. * MARGIN).max(1.) / length.max(1) as f32;
+        let scale = along(width, all.width)
+            .min(along(height, all.height))
+            .min(MAX_EDGE / longest.unwrap_or(1).max(1) as f32);
+        let origin = |space: f32, start: i32, length: i32| {
+            space / 2. - (start as f32 + length as f32 / 2.) * scale
+        };
+        Self {
+            scale,
+            x: origin(width, all.x, all.width),
+            y: origin(height, all.y, all.height),
         }
-    } else if dy < 0. {
-        Position::Top
-    } else {
-        Position::Bottom
+    }
+
+    /// Edges which touch are at the same pixel.
+    pub fn area(&self, rect: &Rect) -> Area {
+        let x = |x: i32| (self.x + x as f32 * self.scale).round();
+        let y = |y: i32| (self.y + y as f32 * self.scale).round();
+        let (left, top) = (x(rect.x), y(rect.y));
+        Area {
+            x: left,
+            y: top,
+            width: x(rect.x + rect.width) - left,
+            height: y(rect.y + rect.height) - top,
+        }
+    }
+
+    pub fn point(&self, x: f32, y: f32) -> Point {
+        Point {
+            x: ((x - self.x) / self.scale).round() as i32,
+            y: ((y - self.y) / self.scale).round() as i32,
+        }
+    }
+
+    pub fn length(&self, pixels: f32) -> i32 {
+        (pixels / self.scale).round() as i32
+    }
+}
+
+/// How much of a device there is space for.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Room {
+    /// icon above name and status
+    Full,
+    /// name and status
+    Text,
+    Name,
+    /// The rest is only in the tooltip.
+    Icon,
+    Nothing,
+}
+
+impl Room {
+    pub fn of(area: &Area) -> Self {
+        let fits = |width, height| area.width >= width && area.height >= height;
+        if fits(110., 88.) {
+            Self::Full
+        } else if fits(72., 54.) {
+            Self::Text
+        } else if fits(48., 30.) {
+            Self::Name
+        } else if fits(22., 22.) {
+            Self::Icon
+        } else {
+            Self::Nothing
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use Position::*;
 
-    fn overlap(a: &Rect, b: &Rect) -> bool {
-        a.x < b.x + b.width && b.x < a.x + a.width && a.y < b.y + b.height && b.y < a.y + a.height
-    }
+    const LAPTOP: Rect = Rect::new(0, 0, 1500, 1000);
 
     #[test]
-    fn matches_the_design() {
-        let d = desk(575., 502., &[Left, Right]);
-        assert_eq!(d.card, CardSize::Full);
-        let cards = [&d.devices[0], &d.local, &d.devices[1]];
-        for (card, x) in cards.into_iter().zip([16., 200., 384.]) {
-            assert_eq!((card.width, card.height), (176., 110.));
-            assert!((card.x - x).abs() <= 1., "{card:?}");
-            assert!((card.y - 195.).abs() <= 1., "{card:?}");
-        }
-        // the smallest window
-        let d = desk(455., 462., &[Left, Right]);
-        assert_eq!(d.card, CardSize::Small);
-        assert!((d.devices[0].width - 138.).abs() <= 1., "{d:?}");
-        assert_eq!(d.devices[0].height, 86.);
-    }
-
-    #[test]
-    fn cards_never_overlap_or_leave_the_desk() {
-        let many = |pos, n| vec![pos; n];
+    fn everything_is_visible_and_to_scale() {
         let cases = [
-            vec![],
-            vec![Left, Right, Top, Bottom],
-            many(Right, 6),
-            many(Right, 30),
-            many(Top, 7),
-            [many(Left, 9), many(Top, 4), many(Bottom, 1)].concat(),
-            [many(Bottom, 5), many(Right, 2)].concat(),
+            vec![LAPTOP],
+            vec![LAPTOP, Rect::new(1500, -600, 2560, 1440)],
+            vec![LAPTOP, Rect::new(-1920, 200, 1920, 1080)],
+            (0..12)
+                .map(|i| Rect::new(1500, i * 1080 - 5000, 1920, 1080))
+                .chain([LAPTOP])
+                .collect(),
         ];
-        for (width, height) in [(575., 502.), (455., 462.), (455., 380.), (1400., 900.)] {
-            for positions in &cases {
-                let d = desk(width, height, positions);
-                assert_eq!(d.devices.len(), positions.len());
-                let mut cards = d.devices.clone();
-                cards.push(d.local);
-                for (i, card) in cards.iter().enumerate() {
-                    assert!(card.x >= 0. && card.x + card.width <= width, "{card:?}");
-                    assert!(card.y >= 0. && card.y + card.height <= d.height, "{card:?}");
-                    for other in &cards[i + 1..] {
-                        assert!(!overlap(card, other), "{card:?} {other:?}");
+        // the usual and the smallest window, and one which is not measured yet
+        for (width, height) in [(575., 502.), (455., 462.), (1400., 900.), (0., 0.)] {
+            for rects in &cases {
+                let fit = Fit::new(width, height, rects);
+                for rect in rects {
+                    let area = fit.area(rect);
+                    if width > 0. {
+                        assert!(area.x >= 0. && area.x + area.width <= width, "{area:?}");
+                        assert!(area.y >= 0. && area.y + area.height <= height, "{area:?}");
+                        let ratio = rect.width as f32 / rect.height as f32;
+                        // rounded to pixels
+                        assert!((area.width - area.height * ratio).abs() < 3., "{area:?}");
                     }
-                }
-                for (card, &pos) in d.devices.iter().zip(positions) {
-                    let (x, y) = card.center();
-                    let beside = matches!(pos, Left | Right);
-                    // rows above and below are as wide as three cards
-                    if beside && positions.len() <= 4 {
-                        assert_eq!(side_at(&d.local, x, y), pos);
-                    }
+                    assert!(area.width <= MAX_EDGE + 1. && area.height <= MAX_EDGE + 1.);
                 }
             }
         }
     }
 
     #[test]
-    fn many_devices_on_one_side_fit_without_scrolling() {
-        let d = desk(575., 502., &[Right; 10]);
-        assert_eq!((d.card, d.height), (CardSize::Line, 502.));
-        assert!(desk(575., 502., &[Right; 30]).height > 502.);
+    fn touching_displays_touch_in_the_window() {
+        let right = Rect::new(1500, 333, 1111, 777);
+        let fit = Fit::new(575., 502., &[LAPTOP, right]);
+        let (laptop, right) = (fit.area(&LAPTOP), fit.area(&right));
+        assert_eq!(laptop.x + laptop.width, right.x);
     }
 
     #[test]
-    fn dropping_picks_the_closest_side() {
-        let local = desk(575., 502., &[]).local;
-        assert_eq!(side_at(&local, 20., 250.), Left);
-        assert_eq!(side_at(&local, 560., 250.), Right);
-        assert_eq!(side_at(&local, 290., 10.), Top);
-        assert_eq!(side_at(&local, 290., 490.), Bottom);
+    fn points_of_the_window_are_converted_back() {
+        let fit = Fit::new(575., 502., &[LAPTOP, Rect::new(-1920, 200, 1920, 1080)]);
+        for (x, y) in [(0, 0), (1500, 1000), (-1920, 200)] {
+            let area = fit.area(&Rect::new(x, y, 10, 10));
+            let point = fit.point(area.x, area.y);
+            let pixel = fit.length(1.);
+            assert!((point.x - x).abs() <= pixel && (point.y - y).abs() <= pixel);
+        }
+    }
+
+    #[test]
+    fn small_displays_show_less() {
+        let room = |width, height| {
+            Room::of(&Area {
+                x: 0.,
+                y: 0.,
+                width,
+                height,
+            })
+        };
+        assert_eq!(room(180., 100.), Room::Full);
+        assert_eq!(room(100., 56.), Room::Text);
+        assert_eq!(room(60., 34.), Room::Name);
+        assert_eq!(room(39., 22.), Room::Icon);
+        assert_eq!(room(16., 9.), Room::Nothing);
     }
 }

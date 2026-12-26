@@ -132,6 +132,13 @@ fn edges_and_centres_attract_a_little() {
 }
 
 #[test]
+fn blocks_attract_each_other_without_a_gap() {
+    let other = Rect::new(1500, -500, 900, 600);
+    let snap = |y| snap(&[LAPTOP], &[other], (900, 600), p(1500, y), 20).y;
+    assert_eq!((snap(90), snap(115), snap(130)), (100, 100, 130));
+}
+
+#[test]
 fn block_only_chosen_by_its_side_is_in_the_middle() {
     let sides = [Left, Right, Top, Bottom];
     let blocks = sides.map(|side| block((500, 400), None, side));

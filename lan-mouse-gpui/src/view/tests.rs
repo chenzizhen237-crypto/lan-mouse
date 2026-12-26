@@ -14,9 +14,12 @@ use std::{
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, ElementId, TestAppContext, Window,
     base::Root,
-    test::{TestAppContextExt, TestWindowExt},
+    test::{TestAppContextExt, TestEventExt, TestWindowExt},
 };
-use lan_mouse_ipc::{ClientConfig, ClientState, FrontendEvent, FrontendRequest, Position, Status};
+use lan_mouse_ipc::{
+    ClientConfig, ClientState, FrontendEvent, FrontendRequest, Position, Status,
+    layout::{Point as Place, Rect},
+};
 
 use super::*;
 use crate::{
@@ -47,7 +50,7 @@ fn client(host: &str, pos: Position) -> (ClientConfig, ClientState) {
     };
     let state = ClientState {
         active: true,
-        // without an address there is an error instead of the position control
+        // without an address there is an error
         ips: [std::net::Ipv4Addr::LOCALHOST.into()].into(),
         ..Default::default()
     };
@@ -88,6 +91,7 @@ impl Ui {
         for event in [
             FrontendEvent::CaptureStatus(Status::Enabled),
             FrontendEvent::EmulationStatus(Status::Enabled),
+            FrontendEvent::Displays(vec![Rect::new(0, 0, 1500, 1000)]),
             FrontendEvent::Enumerate(vec![(0, studio.0, studio.1), (1, desktop.0, desktop.1)]),
         ] {
             ui.receive(LinkEvent::Event(event), cx);
@@ -129,18 +133,29 @@ impl Ui {
             .collect()
     }
 
-    /// what the service answers when a device is at another side
-    fn moved(&mut self, handle: ClientHandle, pos: Position, cx: &mut TestAppContext) {
-        let (config, state) = client(["studio", "desktop"][handle as usize], pos);
-        self.receive(
-            LinkEvent::Event(FrontendEvent::State(handle, config, state)),
-            cx,
-        );
+    fn place(&self, handle: ClientHandle, cx: &TestAppContext) -> Rect {
+        self.controller
+            .read_with(cx, |this, _| this.model.arrangement()[&handle])
     }
 
-    fn position(&self, handle: ClientHandle, cx: &TestAppContext) -> Position {
-        self.controller
-            .read_with(cx, |this, _| this.model.devices[&handle].config.pos)
+    /// Holds a device in the middle and moves it by this many pixels.
+    fn hold(&self, handle: ClientHandle, x: f32, y: f32, cx: &mut TestAppContext) {
+        self.with(cx, |window, cx| {
+            let from = window.find(card(handle)).bounds().center();
+            window.pointer_move(from, None, cx);
+            window.pointer_down(from, MouseButton::Left, cx);
+            for step in 1..=4 {
+                let part = step as f32 / 4.;
+                let to = from + point(px(x * part), px(y * part));
+                window.pointer_move(to, Some(MouseButton::Left), cx);
+            }
+        });
+    }
+
+    fn release(&self, cx: &mut TestAppContext) {
+        self.with(cx, |window, cx| {
+            window.pointer_up(window.mouse_position(), MouseButton::Left, cx);
+        });
     }
 
     fn dialog(&self, cx: &TestAppContext) -> Option<Dialog> {
@@ -175,51 +190,100 @@ async fn adding_a_device_needs_an_address(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn keyboard_moves_a_device_and_swaps_sides(cx: &mut TestAppContext) {
-    let mut ui = Ui::new(cx).await;
+async fn arrow_keys_move_a_device(cx: &mut TestAppContext) {
+    let ui = Ui::new(cx).await;
+    // its size is not known, so it is 1920x1080 and centred
+    assert_eq!(ui.place(0, cx).origin(), Place { x: 1500, y: -40 });
     ui.with(cx, |window, cx| {
         window.click(card(0), cx);
-        window.press("alt-up", cx);
+        window.press("down", cx);
+        window.press("down", cx);
+        // that is something else
+        window.press("alt-down", cx);
     });
-    assert_eq!(ui.sent(), [Req::UpdatePosition(0, Position::Top)]);
-    // only the service decides where it is
-    assert_eq!(ui.position(0, cx), Position::Right);
-    ui.moved(0, Position::Top, cx);
-    assert_eq!(ui.position(0, cx), Position::Top);
-
-    ui.with(cx, |window, cx| window.press("alt-left", cx));
     assert_eq!(
         ui.sent(),
         [
-            // the side that studio comes from
-            Req::UpdatePosition(1, Position::Top),
-            Req::UpdatePosition(0, Position::Left),
-            Req::Activate(0, true),
+            Req::UpdatePlace(0, Place { x: 1500, y: 0 }),
+            Req::UpdatePlace(0, Place { x: 1500, y: 40 }),
         ]
     );
-    ui.moved(1, Position::Top, cx);
-    ui.moved(0, Position::Left, cx);
-    assert_eq!(ui.position(0, cx), Position::Left);
-    assert_eq!(ui.position(1, cx), Position::Top);
+    ui.with(cx, |window, _| {
+        let card = window.find(card(0));
+        assert_eq!(card.role(), Some(Role::Button));
+        assert_eq!(card.selected(), Some(true));
+    });
 }
 
 #[gpui_kit::test]
-async fn position_control_moves_the_selected_device(cx: &mut TestAppContext) {
-    let mut ui = Ui::new(cx).await;
-    ui.with(cx, |window, cx| window.click(card(1), cx));
-    ui.with(cx, |window, cx| window.click("arrow-down", cx));
-    assert_eq!(ui.sent(), [Req::UpdatePosition(1, Position::Bottom)]);
-    ui.moved(1, Position::Bottom, cx);
-    assert_eq!(ui.position(1, cx), Position::Bottom);
-    // it is there already
-    ui.with(cx, |window, cx| window.click("arrow-down", cx));
+async fn dragging_moves_a_device_when_it_is_released(cx: &mut TestAppContext) {
+    let ui = Ui::new(cx).await;
+    ui.hold(0, 20., 40., cx);
+    ui.with(cx, |window, _| {
+        assert!(window.try_find("landing").is_some());
+    });
+    // nothing happens before
+    assert_eq!(ui.sent(), []);
+    assert_eq!(ui.place(0, cx).y, -40);
+    ui.release(cx);
+    let place = ui.place(0, cx);
+    assert_eq!(ui.sent(), [Req::UpdatePlace(0, place.origin())]);
+    // the offset is kept, and it still touches the display
+    assert_eq!(place.x, 1500);
+    assert!((200..460).contains(&place.y), "{place:?}");
+    ui.with(cx, |window, _| {
+        assert!(window.try_find("landing").is_none());
+    });
+}
+
+#[gpui_kit::test]
+async fn dragging_next_to_the_aligned_place_aligns(cx: &mut TestAppContext) {
+    let ui = Ui::new(cx).await;
+    ui.hold(0, 0., 5., cx);
+    ui.release(cx);
+    assert_eq!(ui.sent(), [Req::UpdatePlace(0, Place { x: 1500, y: 0 })]);
+}
+
+#[gpui_kit::test]
+async fn devices_do_not_overlap_when_dropped_on_each_other(cx: &mut TestAppContext) {
+    let ui = Ui::new(cx).await;
+    ui.with(cx, |window, cx| window.drag_to(card(0), card(1), cx));
+    let (studio, desktop) = (ui.place(0, cx), ui.place(1, cx));
+    assert_eq!(ui.sent(), [Req::UpdatePlace(0, studio.origin())]);
+    assert!(!studio.overlaps(&desktop));
+    assert_eq!(desktop.origin(), Place { x: -1920, y: -40 });
+}
+
+#[gpui_kit::test]
+async fn escape_cancels_a_drag(cx: &mut TestAppContext) {
+    let ui = Ui::new(cx).await;
+    ui.hold(0, 0., 60., cx);
+    ui.with(cx, |window, cx| window.press("escape", cx));
+    ui.with(cx, |window, cx| {
+        assert!(!cx.has_active_drag());
+        assert!(window.try_find("landing").is_none());
+    });
+    ui.release(cx);
+    assert_eq!(ui.sent(), []);
+    assert_eq!(ui.place(0, cx).y, -40);
+}
+
+#[gpui_kit::test]
+async fn dropping_outside_of_the_arrangement_does_nothing(cx: &mut TestAppContext) {
+    let ui = Ui::new(cx).await;
+    // over the details
+    ui.hold(0, 250., 0., cx);
+    ui.with(cx, |window, _| {
+        assert!(window.try_find("landing").is_none());
+    });
+    ui.release(cx);
     assert_eq!(ui.sent(), []);
 }
 
 #[gpui_kit::test]
-async fn dragging_a_card_moves_the_device(cx: &mut TestAppContext) {
-    let ui = Ui::new(cx).await;
-    // desktop is at the left, so the devices change places
+async fn dragging_swaps_sides_if_the_displays_are_not_known(cx: &mut TestAppContext) {
+    let mut ui = Ui::new(cx).await;
+    ui.receive(LinkEvent::Event(FrontendEvent::Displays(vec![])), cx);
     ui.with(cx, |window, cx| window.drag_to(card(0), card(1), cx));
     assert_eq!(
         ui.sent(),
