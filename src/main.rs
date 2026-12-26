@@ -1,3 +1,6 @@
+#[cfg(feature = "gpui")]
+mod gpui;
+
 use env_logger::Env;
 use input_capture::InputCaptureError;
 use input_emulation::InputEmulationError;
@@ -65,7 +68,9 @@ fn run() -> Result<(), LanMouseError> {
         None => {
             //  otherwise start the service as a child process and
             //  run a frontend
-            #[cfg(feature = "gtk")]
+            #[cfg(feature = "gpui")]
+            gpui::run();
+            #[cfg(all(feature = "gtk", not(feature = "gpui")))]
             {
                 // Only spawn a new daemon if one isn't already running
                 let mut service = if lan_mouse_ipc::is_service_running() {
@@ -89,8 +94,8 @@ fn run() -> Result<(), LanMouseError> {
                 }
                 res?;
             }
-            #[cfg(not(feature = "gtk"))]
-            // run daemon if gtk is diabled
+            #[cfg(not(any(feature = "gtk", feature = "gpui")))]
+            // run daemon if there is no frontend
             run_daemon(config)?;
         }
     }
@@ -99,6 +104,11 @@ fn run() -> Result<(), LanMouseError> {
 }
 
 fn run_daemon(config: Config) -> Result<(), LanMouseError> {
+    // before the supervisor and the service start waiting for them
+    #[cfg(unix)]
+    if let Err(e) = lan_mouse::signals::unblock_all() {
+        log::warn!("could not unblock signals: {e}");
+    }
     #[cfg(target_os = "macos")]
     if watchdog::is_supervisor() {
         let started_by_gui = config.wait_for_window();
@@ -133,7 +143,7 @@ where
     Ok(runtime.block_on(LocalSet::new().run_until(f))?)
 }
 
-#[cfg(feature = "gtk")]
+#[cfg(any(feature = "gtk", feature = "gpui"))]
 fn start_service() -> Result<process::Child, io::Error> {
     let child = process::Command::new(std::env::current_exe()?)
         .args(std::env::args().skip(1))

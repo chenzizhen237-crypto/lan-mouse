@@ -1,0 +1,66 @@
+[package]
+name = "lan-mouse-gpui"
+description = "GPUI Frontend for lan-mouse"
+version = "0.4.0"
+edition = "2021"
+# required by gpui
+rust-version = "1.100"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/feschber/lan-mouse"
+
+# Only the lan-mouse release is tagged: GitHub fires no workflow events
+# when more than three tags are pushed at once.
+[package.metadata.release]
+tag = false
+
+[features]
+# shows the screens with made-up data, only for development
+demo = []
+
+[[example]]
+name = "demo"
+required-features = ["demo"]
+
+[dependencies]
+gpui-kit = "=1.1.0"
+input-event = { path = "../input-event", version = "0.5.0" }
+lan-mouse-ipc = { path = "../lan-mouse-ipc", version = "0.4.0" }
+async-channel = "=2.5.0"
+hostname = "=0.4.2"
+log = "0.4.20"
+sys-locale = "=0.3.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "=0.6.2"
+keycode = "=1.0.0"
+lan-mouse-macos = { path = "../lan-mouse-macos", version = "0.4.0" }
+objc2 = "=0.6.5"
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "NSButton",
+    "NSControl",
+    "NSEvent",
+    "NSImage",
+    "NSMenu",
+    "NSMenuItem",
+    "NSMenuItemBadge",
+    "NSResponder",
+    "NSStatusBar",
+    "NSStatusBarButton",
+    "NSStatusItem",
+    "NSView",
+] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "NSAppleEventDescriptor",
+    "NSAppleEventManager",
+    "NSBundle",
+    "NSError",
+    "NSGeometry",
+    "NSString",
+] }
+
+[dev-dependencies]
+gpui-kit = { version = "=1.1.0", features = ["test-support"] }
+serde_json = "1.0"

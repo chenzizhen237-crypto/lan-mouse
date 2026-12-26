@@ -1,6 +1,7 @@
 //! When to kill and restart the daemon. Knows neither clocks nor processes:
 //! times are durations since an arbitrary start.
 
+use super::EXIT_REPEATED_FREEZES;
 use std::{collections::VecDeque, io, time::Duration};
 
 /// how often the daemon shows that it is running
@@ -206,7 +207,7 @@ impl Supervisor {
                 self.freezes.len() + 1,
                 RESTART_WINDOW.as_secs() / 60
             );
-            return Step::Exit(1);
+            return Step::Exit(EXIT_REPEATED_FREEZES);
         };
         self.freezes.push_back(now);
         log::warn!("restarting the daemon in {delay:?}");
@@ -453,7 +454,7 @@ mod tests {
         sim.daemon.status.capturing = true;
         sim.daemon.frozen = true;
         sim.run(10_000 * MS);
-        assert_eq!(sim.exit, Some(1));
+        assert_eq!(sim.exit, Some(EXIT_REPEATED_FREEZES));
         assert_eq!(sim.daemon.kills.len(), 5);
         assert_eq!(sim.daemon.starts.len(), 5);
         assert!(!sim.daemon.running);

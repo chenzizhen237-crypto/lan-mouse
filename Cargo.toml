@@ -6,6 +6,8 @@ members = [
     "lan-mouse-ipc",
     "lan-mouse-cli",
     "lan-mouse-gtk",
+    "lan-mouse-gpui",
+    "lan-mouse-macos",
     "lan-mouse-proto",
     "xtask",
 ]
@@ -34,6 +36,7 @@ input-emulation = { path = "input-emulation", version = "0.5.0", default-feature
 input-capture = { path = "input-capture", version = "0.5.0", default-features = false }
 lan-mouse-cli = { path = "lan-mouse-cli", version = "0.4.0" }
 lan-mouse-gtk = { path = "lan-mouse-gtk", version = "0.4.0", optional = true, default-features = false }
+lan-mouse-gpui = { path = "lan-mouse-gpui", version = "0.4.0", optional = true }
 lan-mouse-ipc = { path = "lan-mouse-ipc", version = "0.4.0" }
 lan-mouse-proto = { path = "lan-mouse-proto", version = "0.4.0" }
 shadow-rs = { version = "1.2.0", features = ["metadata"] }
@@ -97,6 +100,8 @@ default = [
     "x11_emulation",
 ]
 gtk = ["dep:lan-mouse-gtk"]
+# used instead of the gtk frontend, needs rust 1.100
+gpui = ["dep:lan-mouse-gpui"]
 # attach input-capture / remote-desktop portal dialogs to the gtk window (wayland only)
 gtk_wayland_window_id = ["lan-mouse-gtk?/wayland_window_id"]
 layer_shell_capture = ["input-capture/layer_shell"]

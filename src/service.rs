@@ -9,9 +9,10 @@ use crate::{
     listen::{LanMouseListener, ListenerCreationError},
 };
 use futures::StreamExt;
+use input_event::scancode;
 use lan_mouse_ipc::{
     AsyncFrontendListener, ClientHandle, FrontendEvent, FrontendRequest, IpcError,
-    IpcListenerCreationError, Position, Status,
+    IpcListenerCreationError, MIN_RELEASE_BIND_KEYS, Position, Status,
 };
 use local_channel::mpsc::{Receiver, channel};
 use log;
@@ -77,6 +78,8 @@ pub struct Service {
     /// triggered once the frontend reported its window id (or that it has none);
     /// a token instead of `Notify` so the signal is not lost if it arrives early
     notify_window_id: Option<CancellationToken>,
+    /// the client that currently receives our input
+    active_client: Option<ClientHandle>,
 }
 
 #[derive(Debug)]
@@ -207,6 +210,7 @@ impl Service {
             capture_window_id,
             emulation_window_id,
             notify_window_id,
+            active_client: None,
         };
         Ok(service)
     }
@@ -280,7 +284,11 @@ impl Service {
                 self.save_config();
             }
             FrontendRequest::Delete(handle) => {
+                let existed = self.client_manager.get_state(handle).is_some();
                 self.remove_client(handle);
+                if existed && self.client_manager.clients().is_empty() {
+                    self.config.clear_clients();
+                }
                 self.save_config();
             }
             FrontendRequest::EnableCapture => self.capture.reenable(),
@@ -319,7 +327,34 @@ impl Service {
                 log::info!("window identifier: {handle:?}");
                 self.update_window_identifier(handle);
             }
+            // the listener remembers which connection asked for it
+            FrontendRequest::WatchControl => self.notify_control(),
+            FrontendRequest::ReleaseCapture => self.capture.release(),
+            FrontendRequest::SetReleaseBind(keys) => self.set_release_bind(keys),
         }
+    }
+
+    /// tells frontends that asked for it who has the input and how to get it back
+    fn notify_control(&mut self) {
+        self.notify_frontend(FrontendEvent::ActiveClient(self.active_client));
+        let release_bind = self.config.release_bind();
+        let release_bind = release_bind.into_iter().map(|key| key as u32).collect();
+        self.notify_frontend(FrontendEvent::ReleaseBind(release_bind));
+    }
+
+    fn set_release_bind(&mut self, keys: Vec<u32>) {
+        match parse_release_bind(&keys) {
+            Ok(release_bind) => {
+                self.config.set_release_bind(release_bind.clone());
+                self.capture.set_release_bind(release_bind);
+                self.save_config();
+            }
+            Err(e) => {
+                log::warn!("rejecting release bind {keys:?}: {e}");
+                self.notify_frontend(FrontendEvent::Error(e));
+            }
+        }
+        self.notify_control();
     }
 
     fn update_window_identifier(&self, handle: Option<lan_mouse_ipc::WindowIdentifier>) {
@@ -475,6 +510,8 @@ impl Service {
             }
             ICaptureEvent::ClientEntered(handle) => {
                 log::info!("entering client {handle} ...");
+                self.active_client = Some(handle);
+                self.notify_control();
                 self.spawn_hook_command(handle, HookKind::Enter);
             }
             ICaptureEvent::NeedsAddress(handle) => {
@@ -489,6 +526,10 @@ impl Service {
             ICaptureEvent::Error(e) => self.notify_frontend(FrontendEvent::Error(e)),
             ICaptureEvent::ClientLeft(handle) => {
                 log::info!("leaving client {handle} ...");
+                if self.active_client == Some(handle) {
+                    self.active_client = None;
+                    self.notify_control();
+                }
                 self.spawn_hook_command(handle, HookKind::Leave);
             }
         }
@@ -529,6 +570,7 @@ impl Service {
         ));
         let keys = self.authorized_keys.read().expect("lock").clone();
         self.notify_frontend(FrontendEvent::AuthorizedUpdated(keys));
+        self.notify_control();
     }
 
     const ENTER_HANDLE_BEGIN: u64 = u64::MAX / 2 + 1;
@@ -770,6 +812,27 @@ impl Service {
     }
 }
 
+fn parse_release_bind(keys: &[u32]) -> Result<Vec<scancode::Linux>, String> {
+    let mut release_bind = Vec::new();
+    for &key in keys {
+        let key = match scancode::Linux::try_from(key) {
+            Ok(scancode::Linux::KeyReserved | scancode::Linux::Invalid) | Err(_) => {
+                return Err(format!("unknown key code {key}"));
+            }
+            Ok(key) => key,
+        };
+        if !release_bind.contains(&key) {
+            release_bind.push(key);
+        }
+    }
+    if release_bind.len() < MIN_RELEASE_BIND_KEYS {
+        return Err(format!(
+            "the release bind needs at least {MIN_RELEASE_BIND_KEYS} different keys"
+        ));
+    }
+    Ok(release_bind)
+}
+
 #[derive(Clone, Copy, Debug)]
 enum HookKind {
     Enter,
@@ -782,5 +845,26 @@ impl std::fmt::Display for HookKind {
             HookKind::Enter => f.write_str("enter"),
             HookKind::Leave => f.write_str("leave"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use scancode::Linux::{KeyA, KeyLeftCtrl};
+
+    #[test]
+    fn release_bind_needs_two_different_known_keys() {
+        let (ctrl, a) = (KeyLeftCtrl as u32, KeyA as u32);
+        assert_eq!(parse_release_bind(&[ctrl, a]), Ok(vec![KeyLeftCtrl, KeyA]));
+        assert_eq!(
+            parse_release_bind(&[ctrl, a, ctrl]),
+            Ok(vec![KeyLeftCtrl, KeyA])
+        );
+        assert!(parse_release_bind(&[]).is_err());
+        assert!(parse_release_bind(&[ctrl]).is_err());
+        assert!(parse_release_bind(&[ctrl, ctrl]).is_err());
+        assert!(parse_release_bind(&[ctrl, u32::MAX]).is_err());
+        assert!(parse_release_bind(&[ctrl, 0]).is_err());
     }
 }

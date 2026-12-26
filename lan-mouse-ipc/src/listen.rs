@@ -27,6 +27,25 @@ use crate::{FrontendEvent, FrontendRequest, IpcError, IpcListenerCreationError};
 
 type ConnectionId = u64;
 
+struct Connection {
+    id: ConnectionId,
+    #[cfg(unix)]
+    tx: WriteHalf<UnixStream>,
+    #[cfg(windows)]
+    tx: WriteHalf<TcpStream>,
+    /// asked for these events with [`FrontendRequest::WatchControl`]
+    watches_control: bool,
+}
+
+/// Whether frontends only understand this if they sent
+/// [`FrontendRequest::WatchControl`]. Others exit when they receive it.
+fn needs_watch_control(event: &FrontendEvent) -> bool {
+    matches!(
+        event,
+        FrontendEvent::ActiveClient(_) | FrontendEvent::ReleaseBind(_)
+    )
+}
+
 pub struct AsyncFrontendListener {
     #[cfg(windows)]
     listener: TcpListener,
@@ -36,10 +55,7 @@ pub struct AsyncFrontendListener {
     socket_path: PathBuf,
     /// lines received per connection, `None` once it is closed or failed
     line_streams: SelectAll<BoxStream<'static, (ConnectionId, Option<String>)>>,
-    #[cfg(unix)]
-    tx_streams: Vec<(ConnectionId, WriteHalf<UnixStream>)>,
-    #[cfg(windows)]
-    tx_streams: Vec<(ConnectionId, WriteHalf<TcpStream>)>,
+    connections: Vec<Connection>,
     next_id: ConnectionId,
 }
 
@@ -89,23 +105,29 @@ impl AsyncFrontendListener {
             #[cfg(unix)]
             socket_path,
             line_streams: SelectAll::new(),
-            tx_streams: vec![],
+            connections: vec![],
             next_id: 0,
         };
 
         Ok(adapter)
     }
 
+    /// send an event to all frontends that understand it
     pub async fn broadcast(&mut self, notify: FrontendEvent) {
+        let only_watching = needs_watch_control(&notify);
         // encode event
         let mut json = serde_json::to_string(&notify).unwrap();
         json.push('\n');
 
         let mut keep = vec![];
         // TODO do simultaneously
-        for (_, tx) in self.tx_streams.iter_mut() {
+        for connection in self.connections.iter_mut() {
+            if only_watching && !connection.watches_control {
+                keep.push(true);
+                continue;
+            }
             // write len + payload
-            if tx.write(json.as_bytes()).await.is_err() {
+            if connection.tx.write(json.as_bytes()).await.is_err() {
                 keep.push(false);
                 continue;
             }
@@ -114,7 +136,7 @@ impl AsyncFrontendListener {
 
         // could not find a better solution because async
         let mut keep = keep.into_iter();
-        self.tx_streams.retain(|_| keep.next().unwrap());
+        self.connections.retain(|_| keep.next().unwrap());
     }
 }
 
@@ -135,10 +157,15 @@ impl Stream for AsyncFrontendListener {
             match line {
                 Some(l) => {
                     let request = serde_json::from_str(l.as_str()).map_err(|e| e.into());
+                    if matches!(request, Ok(FrontendRequest::WatchControl)) {
+                        for connection in self.connections.iter_mut().filter(|c| c.id == id) {
+                            connection.watches_control = true;
+                        }
+                    }
                     return Poll::Ready(Some(request));
                 }
                 // drops the connection, which tells the frontend that we read everything
-                None => self.tx_streams.retain(|(tx_id, _)| *tx_id != id),
+                None => self.connections.retain(|connection| connection.id != id),
             }
         }
         let mut sync = false;
@@ -155,7 +182,11 @@ impl Stream for AsyncFrontendListener {
                 .chain(stream::once(future::ready(None)))
                 .map(move |line| (id, line));
             self.line_streams.push(lines.boxed());
-            self.tx_streams.push((id, tx));
+            self.connections.push(Connection {
+                id,
+                tx,
+                watches_control: false,
+            });
             sync = true;
         }
         if sync {
@@ -179,7 +210,7 @@ mod tests {
         let listener = AsyncFrontendListener {
             listener,
             line_streams: SelectAll::new(),
-            tx_streams: vec![],
+            connections: vec![],
             next_id: 0,
         };
         (listener, addr)
@@ -222,7 +253,7 @@ mod tests {
         for _ in 0..3 {
             assert_eq!(next(&mut listener).await, FrontendRequest::Create);
         }
-        assert_eq!(listener.tx_streams.len(), 1);
+        assert_eq!(listener.connections.len(), 1);
     }
 
     #[tokio::test]
@@ -243,6 +274,77 @@ mod tests {
             };
             tokio::join!(request, receive);
         }
-        assert!(listener.tx_streams.is_empty());
+        assert!(listener.connections.is_empty());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    async fn next(listener: &mut AsyncFrontendListener) -> FrontendRequest {
+        timeout(Duration::from_secs(2), listener.next())
+            .await
+            .expect("request not received")
+            .unwrap()
+            .unwrap()
+    }
+
+    async fn next_event(frontend: &mut BufReader<UnixStream>) -> FrontendEvent {
+        let mut line = String::new();
+        timeout(Duration::from_secs(2), frontend.read_line(&mut line))
+            .await
+            .expect("event not received")
+            .unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_frontends_that_asked_are_told_who_has_the_input() {
+        let name = format!("lan-mouse-test-{}.sock", std::process::id());
+        let socket_path = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_file(&socket_path);
+        let mut listener = AsyncFrontendListener {
+            listener: UnixListener::bind(&socket_path).unwrap(),
+            socket_path: socket_path.clone(),
+            line_streams: SelectAll::new(),
+            connections: vec![],
+            next_id: 0,
+        };
+        let connect = async || BufReader::new(UnixStream::connect(&socket_path).await.unwrap());
+        let watch = b"\"WatchControl\"\n";
+
+        let mut new = connect().await;
+        assert_eq!(next(&mut listener).await, FrontendRequest::Sync);
+        new.get_mut().write_all(watch).await.unwrap();
+        assert_eq!(next(&mut listener).await, FrontendRequest::WatchControl);
+        let mut old = connect().await;
+        assert_eq!(next(&mut listener).await, FrontendRequest::Sync);
+
+        listener
+            .broadcast(FrontendEvent::ActiveClient(Some(1)))
+            .await;
+        listener
+            .broadcast(FrontendEvent::ReleaseBind(vec![1, 2]))
+            .await;
+        listener.broadcast(FrontendEvent::Deleted(3)).await;
+        assert!(matches!(
+            next_event(&mut old).await,
+            FrontendEvent::Deleted(3)
+        ));
+        assert!(matches!(
+            next_event(&mut new).await,
+            FrontendEvent::ActiveClient(Some(1))
+        ));
+        assert!(matches!(
+            next_event(&mut new).await,
+            FrontendEvent::ReleaseBind(keys) if keys == [1, 2]
+        ));
+        assert!(matches!(
+            next_event(&mut new).await,
+            FrontendEvent::Deleted(3)
+        ));
     }
 }

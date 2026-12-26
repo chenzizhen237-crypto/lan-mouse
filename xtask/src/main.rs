@@ -13,7 +13,7 @@ use std::{
 
 use anyhow::{Context, Result, bail};
 use cargo_metadata::{Metadata, MetadataCommand, semver::Version};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 
 /// Where `[package.metadata.bundle]` in Cargo.toml expects the macOS icon. This
 /// is relative to the workspace root, not to the cargo target directory.
@@ -36,6 +36,13 @@ struct Cli {
     command: Task,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Frontend {
+    Gtk,
+    /// Needs Rust 1.100 and no libraries that are not part of macOS.
+    Gpui,
+}
+
 #[derive(Subcommand)]
 enum Task {
     /// Build the macOS app bundle: generate the icon, run `cargo bundle`, then
@@ -50,6 +57,9 @@ enum Task {
         /// Prefix the GTK libraries are installed under [default: `brew --prefix`].
         #[arg(long)]
         prefix: Option<PathBuf>,
+        /// The user interface to build.
+        #[arg(long, value_enum, default_value = "gtk")]
+        frontend: Frontend,
     },
     /// Build the Windows installers: build Lan Mouse, generate the icon, then
     /// build the MSI and the setup bundle around it with WiX.
@@ -91,15 +101,19 @@ fn main() -> Result<()> {
             release,
             target,
             prefix,
+            frontend,
         } => {
             // Fail before building anything.
             if !cfg!(target_os = "macos") {
                 bail!("bundle-macos only runs on macOS");
             }
             icon::make(&root.join(SVG), &root.join(MACOS_SVG))?;
-            cargo_bundle(&root, release, target.as_deref())?;
+            cargo_bundle(&root, release, target.as_deref(), frontend)?;
             let exec_path = bundle_executable(&root, release, target.as_deref())?;
-            bundle_dylibs(&exec_path, prefix.as_deref())
+            match frontend {
+                Frontend::Gtk => bundle_dylibs(&exec_path, prefix.as_deref()),
+                Frontend::Gpui => finish_bundle(&exec_path),
+            }
         }
         Task::BundleWindows { release, gtk_dir } => {
             // Fail before building anything.
@@ -130,6 +144,16 @@ fn bundle_dylibs(exec_path: &Path, prefix: Option<&Path>) -> Result<()> {
 #[cfg(not(target_os = "macos"))]
 fn bundle_dylibs(_exec_path: &Path, _prefix: Option<&Path>) -> Result<()> {
     bail!("bundling libraries needs the Xcode command line tools and only runs on macOS")
+}
+
+#[cfg(target_os = "macos")]
+fn finish_bundle(exec_path: &Path) -> Result<()> {
+    dylibs::finish(exec_path)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn finish_bundle(_exec_path: &Path) -> Result<()> {
+    bail!("signing the bundle only works on macOS")
 }
 
 fn bundle_windows(root: &Path, release: bool, gtk_dir: Option<PathBuf>) -> Result<()> {
@@ -193,7 +217,12 @@ fn cargo_build(root: &Path, release: bool) -> Result<()> {
     run(&mut cmd).context("cargo build failed")
 }
 
-fn cargo_bundle(root: &Path, release: bool, target: Option<&str>) -> Result<()> {
+fn cargo_bundle(
+    root: &Path,
+    release: bool,
+    target: Option<&str>,
+    frontend: Frontend,
+) -> Result<()> {
     let mut cmd = cargo();
     // Only the .app: by default cargo-bundle also builds a .dmg, which would
     // contain the app before its libraries are bundled.
@@ -203,6 +232,12 @@ fn cargo_bundle(root: &Path, release: bool, target: Option<&str>) -> Result<()> 
     }
     if let Some(target) = target {
         cmd.args(["--target", target]);
+    }
+    if frontend == Frontend::Gpui {
+        cmd.args(["--no-default-features", "--features", "gpui"]);
+        // shadow-rs links libgit2. Without pkg-config it is not found in
+        // Homebrew and is built into the executable instead.
+        cmd.env("LIBGIT2_NO_PKG_CONFIG", "1");
     }
     run(&mut cmd)
         .context("cargo bundle failed (install it with `cargo install --locked cargo-bundle`)")

@@ -505,6 +505,8 @@ fn build_ui(app: &Application, service_spawned: bool) {
                     FrontendEvent::IncomingDisconnected(addr) => {
                         window.show_toast(format!("{addr} disconnected").as_str());
                     }
+                    // not requested by this frontend
+                    FrontendEvent::ActiveClient(_) | FrontendEvent::ReleaseBind(_) => {}
                 }
             }
         }

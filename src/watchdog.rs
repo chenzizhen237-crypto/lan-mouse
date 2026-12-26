@@ -46,6 +46,10 @@ use policy::{BEAT_INTERVAL, Daemon, Status, Step, Supervisor, Time};
 
 /// runs the daemon without a supervisor
 pub const DISABLE_VAR: &str = "LAN_MOUSE_NO_WATCHDOG";
+/// Exit code of the supervisor if the daemon froze repeatedly and is not started
+/// again. Differs from all codes the daemon exits with, which are passed on: 0, 1,
+/// 2 (arguments), 101 (panic) and those above 128 (signals).
+pub const EXIT_REPEATED_FREEZES: i32 = 75;
 /// `<pid of the supervisor>:<file descriptor of the shared memory>`
 const CHILD_VAR: &str = "LAN_MOUSE_SUPERVISED";
 
