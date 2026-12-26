@@ -1,11 +1,16 @@
-use super::{Capture, CaptureError, CaptureEvent, Position, error::MacosCaptureCreationError};
+use super::{
+    Capture, CaptureError, CaptureEvent, Position,
+    error::MacosCaptureCreationError,
+    gate::{Cursor, Failure, Gate, Held, Producer, QUEUE_CAPACITY, Queued, WATCHDOG_INTERVAL_MS},
+    tap_health::{Health, Probe, Verdict},
+};
 use async_trait::async_trait;
 use bitflags::bitflags;
 use core_foundation::{
     base::{CFRelease, TCFType, kCFAllocatorDefault},
     date::CFTimeInterval,
     number::{CFBooleanRef, kCFBooleanTrue},
-    runloop::{CFRunLoop, CFRunLoopSource, kCFRunLoopCommonModes},
+    runloop::{CFRunLoop, CFRunLoopSource, kCFRunLoopCommonModes, kCFRunLoopDefaultMode},
     string::{CFStringCreateWithCString, CFStringRef, kCFStringEncodingUTF8},
 };
 use core_graphics::{
@@ -20,23 +25,51 @@ use core_graphics::{
 use futures_core::Stream;
 use input_event::{
     BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, KeyboardEvent, PointerEvent,
+    scancode,
 };
 use keycode::{KeyMap, KeyMapping};
 use libc::c_void;
-use once_cell::unsync::Lazy;
 use std::{
-    collections::HashSet,
+    cell::RefCell,
     ffi::{CString, c_char},
     pin::Pin,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll, ready},
-    thread::{self},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::{
-    Mutex,
-    mpsc::{self, Receiver, Sender},
-    oneshot,
-};
+use tokio::sync::mpsc::{self, Receiver};
+
+/// how often the event tap thread checks on the tap
+const HEALTH_INTERVAL: Duration = Duration::from_millis(100);
+
+/// monotonic milliseconds for the capture lease
+fn now_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+struct MacCursor;
+
+impl Cursor for MacCursor {
+    fn hide(&self) {
+        if let Err(e) = CGDisplay::hide_cursor(&CGDisplay::main()) {
+            log::warn!("failed to hide cursor: {e}");
+        }
+    }
+
+    fn show(&self) {
+        if let Err(e) = CGDisplay::associate_mouse_and_mouse_cursor_position(true) {
+            log::warn!("failed to re-associate cursor: {e}");
+        }
+        if let Err(e) = CGDisplay::show_cursor(&CGDisplay::main()) {
+            log::warn!("failed to show cursor: {e}");
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 struct Bounds {
@@ -46,44 +79,33 @@ struct Bounds {
     ymax: f64,
 }
 
-#[derive(Debug)]
+/// state owned by the event tap thread
 struct InputCaptureState {
-    /// active capture positions
-    active_clients: Lazy<HashSet<Position>>,
-    /// the currently entered capture position, if any
-    current_pos: Option<Position>,
     /// position where the cursor was captured
     enter_position: Option<CGPoint>,
     /// bounds of the input capture area
     bounds: Bounds,
     /// current state of modifier keys
     modifier_state: XMods,
-}
-
-#[derive(Debug)]
-enum ProducerEvent {
-    Release,
-    Create(Position),
-    Destroy(Position),
-    Grab(Position),
-    EventTapDisabled,
-    DisplayReconfigured,
+    /// who saw which key go down
+    held: Held,
+    producer: Producer,
 }
 
 impl InputCaptureState {
-    fn new() -> Result<Self, MacosCaptureCreationError> {
+    fn new(producer: Producer) -> Result<Self, MacosCaptureCreationError> {
         let mut res = Self {
-            active_clients: Lazy::new(HashSet::new),
-            current_pos: None,
             enter_position: None,
             bounds: Bounds::default(),
             modifier_state: Default::default(),
+            held: Default::default(),
+            producer,
         };
         res.update_bounds()?;
         Ok(res)
     }
 
-    fn crossed(&mut self, event: &CGEvent) -> Option<Position> {
+    fn crossed(&self, gate: &Gate, event: &CGEvent) -> Option<Position> {
         let location = event.location();
         let relative_x = event.get_double_value_field(EventField::MOUSE_EVENT_DELTA_X);
         let relative_y = event.get_double_value_field(EventField::MOUSE_EVENT_DELTA_Y);
@@ -91,7 +113,15 @@ impl InputCaptureState {
         // The cursor can rest exactly on the left / top bound, so the motion
         // must also point towards the barrier. Otherwise moving along the
         // edge would count as crossing it.
-        for &position in self.active_clients.iter() {
+        for position in [
+            Position::Left,
+            Position::Right,
+            Position::Top,
+            Position::Bottom,
+        ] {
+            if !gate.has_position(position) {
+                continue;
+            }
             if (position == Position::Left
                 && relative_x < 0.0
                 && (location.x + relative_x) <= self.bounds.xmin)
@@ -128,8 +158,8 @@ impl InputCaptureState {
         Ok(())
     }
 
-    /// start the input capture by
-    fn start_capture(&mut self, event: &CGEvent, position: Position) -> Result<(), CaptureError> {
+    /// remember where the cursor has to stay while captured
+    fn start_capture(&mut self, event: &CGEvent, position: Position) {
         let mut location = event.location();
         let edge_offset = 1.0;
         // move cursor location to display bounds
@@ -140,81 +170,18 @@ impl InputCaptureState {
             Position::Bottom => location.y = self.bounds.ymax - edge_offset,
         };
         self.enter_position = Some(location);
-        self.reset_cursor()
+        self.reset_cursor();
     }
 
     /// resets the cursor to the position, where the capture started
-    fn reset_cursor(&mut self) -> Result<(), CaptureError> {
-        let pos = self.enter_position.expect("capture active");
-        log::trace!("Resetting cursor position to: {}, {}", pos.x, pos.y);
-        CGDisplay::warp_mouse_cursor_position(pos).map_err(CaptureError::WarpCursor)
-    }
-
-    fn hide_cursor(&self) -> Result<(), CaptureError> {
-        CGDisplay::hide_cursor(&CGDisplay::main()).map_err(CaptureError::CoreGraphics)
-    }
-
-    fn show_cursor(&self) -> Result<(), CaptureError> {
-        CGDisplay::show_cursor(&CGDisplay::main()).map_err(CaptureError::CoreGraphics)
-    }
-
-    async fn handle_producer_event(
-        &mut self,
-        producer_event: ProducerEvent,
-    ) -> Result<(), CaptureError> {
-        log::debug!("handling event: {producer_event:?}");
-        match producer_event {
-            ProducerEvent::Release => {
-                if self.current_pos.is_some() {
-                    self.show_cursor()?;
-                    self.current_pos = None;
-                }
-            }
-            ProducerEvent::Grab(pos) => {
-                if self.current_pos.is_none() {
-                    self.hide_cursor()?;
-                    self.current_pos = Some(pos);
-                }
-            }
-            ProducerEvent::Create(p) => {
-                self.active_clients.insert(p);
-            }
-            ProducerEvent::Destroy(p) => {
-                if let Some(current) = self.current_pos {
-                    if current == p {
-                        self.show_cursor()?;
-                        self.current_pos = None;
-                    };
-                }
-                self.active_clients.remove(&p);
-            }
-            ProducerEvent::EventTapDisabled => {
-                // Tap death can happen mid-capture (TCC Accessibility
-                // revoked, tap-timeout, etc). Release state so we
-                // don't leave the cursor hidden even if the outer
-                // task only logs this error rather than propagating.
-                if self.current_pos.is_some() {
-                    self.show_cursor()?;
-                    self.current_pos = None;
-                }
-                return Err(CaptureError::EventTapDisabled);
-            }
-            ProducerEvent::DisplayReconfigured => {
-                // The macOS display configuration changed — a monitor
-                // was plugged in/out, the resolution changed, the
-                // arrangement was rearranged, etc. Re-fetch the
-                // active-display bounds so barrier crossings and the
-                // cursor-warp on capture-start use the current
-                // geometry instead of whatever was true at process
-                // start.
-                if let Err(e) = self.update_bounds() {
-                    log::warn!("failed to refresh display bounds: {e}");
-                } else {
-                    log::info!("display reconfigured: {:?}", self.bounds);
-                }
-            }
+    fn reset_cursor(&self) {
+        let Some(pos) = self.enter_position else {
+            return;
         };
-        Ok(())
+        log::trace!("Resetting cursor position to: {}, {}", pos.x, pos.y);
+        if let Err(e) = CGDisplay::warp_mouse_cursor_position(pos) {
+            log::warn!("failed to warp mouse cursor: {e}");
+        }
     }
 }
 
@@ -427,19 +394,127 @@ fn get_events(
     Ok(())
 }
 
-fn create_event_tap<'a>(
-    client_state: Arc<Mutex<InputCaptureState>>,
-    notify_tx: Sender<ProducerEvent>,
-    event_tx: Sender<(Position, CaptureEvent)>,
-) -> Result<CGEventTap<'a>, MacosCaptureCreationError> {
-    // Shared slot for the tap's mach port pointer. Stored as `usize`
-    // because raw pointers aren't `Send`, but the integer
-    // representation is — and CGEventTapEnable is documented as
-    // thread-safe. Set immediately after CGEventTap::new returns;
-    // read by the callback to recover from a TapDisabledByTimeout.
-    let tap_mach_port: Arc<OnceLock<usize>> = Arc::new(OnceLock::new());
-    let tap_mach_port_cb = Arc::clone(&tap_mach_port);
+/// The event tap callback. Local input waits for this to return, so nothing in
+/// here may block.
+fn handle_tap_event(
+    gate: &Gate,
+    state: &mut InputCaptureState,
+    event_type: CGEventType,
+    cg_ev: &CGEvent,
+) -> CallbackResult {
+    log::trace!("Got event from tap: {event_type:?}");
 
+    if matches!(
+        event_type,
+        CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
+    ) {
+        log::error!("CGEventTap disabled ({event_type:?}), releasing capture");
+        // events were and will be missed, what is held is unknown now
+        state.held = Default::default();
+        gate.fail(Failure::TapDisabled);
+        return CallbackResult::Keep;
+    }
+
+    let now = now_ms();
+    gate.expire(now);
+
+    let mut events = vec![];
+    if let Err(e) = get_events(&event_type, cg_ev, &mut events, &mut state.modifier_state) {
+        match gate.session() {
+            Some(_) => log::error!("Failed to get events: {e}"),
+            None => log::debug!("Failed to get events: {e}"),
+        }
+    }
+
+    let mut session = gate.session();
+
+    // Did we cross a barrier?
+    if session.is_none() && matches!(event_type, CGEventType::MouseMoved) {
+        if let Some(pos) = state.crossed(gate, cg_ev) {
+            if let Some(generation) = gate.grab(pos, now) {
+                state.start_capture(cg_ev, pos);
+                state
+                    .producer
+                    .send(gate, generation, pos, CaptureEvent::Begin);
+                return match gate.session() {
+                    Some(_) => swallow(cg_ev),
+                    None => CallbackResult::Keep,
+                };
+            }
+        }
+    }
+
+    let capturing = session.is_some();
+    let flags_changed = matches!(event_type, CGEventType::FlagsChanged);
+    let repeat = matches!(event_type, CGEventType::KeyDown)
+        && cg_ev.get_integer_value_field(EventField::KEYBOARD_EVENT_AUTOREPEAT) != 0;
+
+    // whether the local system must not see this event
+    let mut withhold = capturing;
+    for event in &events {
+        let (code, pressed) = match *event {
+            // caps lock reports its lock state, not whether it is held
+            CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key { key, .. }))
+                if key == scancode::Linux::KeyCapsLock as u32 =>
+            {
+                continue;
+            }
+            CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key { key, state, .. })) => {
+                (key, state != 0)
+            }
+            CaptureEvent::Input(Event::Pointer(PointerEvent::Button { button, state, .. })) => {
+                (button, state != 0)
+            }
+            _ => continue,
+        };
+        withhold = if pressed {
+            state.held.press(code, capturing, repeat)
+        } else {
+            state.held.release(code, capturing, flags_changed)
+        };
+        if capturing && pressed && state.held.release_bind_held(gate) {
+            log::info!("releasing capture: release-bind pressed");
+            gate.release();
+            return swallow(cg_ev);
+        }
+    }
+
+    if let Some((generation, pos)) = session.take() {
+        for event in events {
+            state.producer.send(gate, generation, pos, event);
+        }
+        // Keep (hidden) cursor at the edge of the screen
+        if matches!(
+            event_type,
+            CGEventType::MouseMoved
+                | CGEventType::LeftMouseDragged
+                | CGEventType::RightMouseDragged
+                | CGEventType::OtherMouseDragged
+        ) && gate.session().is_some()
+        {
+            state.reset_cursor();
+        }
+    }
+
+    if withhold {
+        swallow(cg_ev)
+    } else {
+        CallbackResult::Keep
+    }
+}
+
+fn swallow(cg_ev: &CGEvent) -> CallbackResult {
+    // Returning Drop should stop the event from being processed
+    // but core fundation still returns the event
+    cg_ev.set_type(CGEventType::Null);
+    CallbackResult::Drop
+}
+
+fn create_event_tap(
+    gate: Arc<Gate>,
+    state: InputCaptureState,
+    bounds_dirty: Arc<AtomicBool>,
+) -> Result<(CGEventTap<'static>, CFRunLoopSource), MacosCaptureCreationError> {
     let cg_events_of_interest: Vec<CGEventType> = vec![
         CGEventType::LeftMouseDown,
         CGEventType::LeftMouseUp,
@@ -457,114 +532,26 @@ fn create_event_tap<'a>(
         CGEventType::FlagsChanged,
     ];
 
-    let event_tap_callback = move |_proxy: CGEventTapProxy,
-                                   event_type: CGEventType,
-                                   cg_ev: &CGEvent| {
-        log::trace!("Got event from tap: {event_type:?}");
-        let mut state = client_state.blocking_lock();
-        let mut capture_position = None;
-        let mut res_events = vec![];
-
-        if matches!(event_type, CGEventType::TapDisabledByTimeout) {
-            // The kernel disables the tap when our callback runs
-            // longer than ~1s on a single event — typical causes
-            // are heavy load, scheduler contention, or this
-            // process being briefly suspended (e.g. App Nap on a
-            // long idle). It is NOT a fatal condition: Apple's
-            // documented recovery is to call CGEventTapEnable
-            // and resume processing. Re-enable in place and KEEP
-            // existing capture state so the user doesn't see the
-            // cursor pop back to the local screen mid-session.
-            if let Some(&port) = tap_mach_port_cb.get() {
-                log::warn!("CGEventTap disabled by timeout — re-enabling");
-                unsafe {
-                    CGEventTapEnable(port as *mut c_void, true);
+    // only ever borrowed on the tap thread
+    let state = RefCell::new(state);
+    let event_tap_callback =
+        move |_proxy: CGEventTapProxy, event_type: CGEventType, cg_ev: &CGEvent| {
+            let Ok(mut state) = state.try_borrow_mut() else {
+                return CallbackResult::Keep;
+            };
+            if bounds_dirty.swap(false, Ordering::SeqCst) {
+                // The macOS display configuration changed — a monitor was plugged
+                // in/out, the resolution changed, the arrangement was rearranged,
+                // etc. Use the current geometry for barrier crossings and the
+                // cursor-warp on capture-start.
+                if let Err(e) = state.update_bounds() {
+                    log::warn!("failed to refresh display bounds: {e}");
+                } else {
+                    log::info!("display reconfigured: {:?}", state.bounds);
                 }
-            } else {
-                log::error!(
-                    "CGEventTap disabled by timeout, but mach port not yet stored — cannot re-enable"
-                );
             }
-            return CallbackResult::Keep;
-        }
-
-        if matches!(event_type, CGEventType::TapDisabledByUserInput) {
-            // Deliberate kill — secure-input mode (e.g. password
-            // field), TCC Accessibility revoked mid-session, or
-            // the user disabling event-monitoring. We can't
-            // recover from this; drop captured state synchronously
-            // and return Keep on this event. Otherwise the
-            // `current_pos.is_some()` branch below would drop this
-            // event (and any racing callback still in flight) back
-            // into `CallbackResult::Drop`, silently eating the
-            // user's clicks and keypresses while the tap winds
-            // down. Clear state + show the cursor here, then
-            // notify the producer loop so the service can tear
-            // down cleanly.
-            log::error!("CGEventTap disabled by user input, releasing capture state");
-            if state.current_pos.is_some() {
-                let _ = CGDisplay::show_cursor(&CGDisplay::main());
-                state.current_pos = None;
-            }
-            notify_tx
-                .blocking_send(ProducerEvent::EventTapDisabled)
-                .unwrap_or_else(|e| {
-                    log::error!("Failed to send notification: {e}");
-                });
-            return CallbackResult::Keep;
-        }
-
-        // Are we in a client?
-        if let Some(current_pos) = state.current_pos {
-            capture_position = Some(current_pos);
-            get_events(
-                &event_type,
-                cg_ev,
-                &mut res_events,
-                &mut state.modifier_state,
-            )
-            .unwrap_or_else(|e| {
-                log::error!("Failed to get events: {e}");
-            });
-
-            // Keep (hidden) cursor at the edge of the screen
-            if matches!(
-                event_type,
-                CGEventType::MouseMoved
-                    | CGEventType::LeftMouseDragged
-                    | CGEventType::RightMouseDragged
-                    | CGEventType::OtherMouseDragged
-            ) {
-                state.reset_cursor().unwrap_or_else(|e| log::warn!("{e}"));
-            }
-        } else if matches!(event_type, CGEventType::MouseMoved) {
-            // Did we cross a barrier?
-            if let Some(new_pos) = state.crossed(cg_ev) {
-                capture_position = Some(new_pos);
-                state
-                    .start_capture(cg_ev, new_pos)
-                    .unwrap_or_else(|e| log::warn!("{e}"));
-                res_events.push(CaptureEvent::Begin);
-                notify_tx
-                    .blocking_send(ProducerEvent::Grab(new_pos))
-                    .expect("Failed to send notification");
-            }
-        }
-
-        if let Some(pos) = capture_position {
-            res_events.iter().for_each(|e| {
-                // error must be ignored, since the event channel
-                // may already be closed when the InputCapture instance is dropped.
-                let _ = event_tx.blocking_send((pos, *e));
-            });
-            // Returning Drop should stop the event from being processed
-            // but core fundation still returns the event
-            cg_ev.set_type(CGEventType::Null);
-            CallbackResult::Drop
-        } else {
-            CallbackResult::Keep
-        }
-    };
+            handle_tap_event(&gate, &mut state, event_type, cg_ev)
+        };
 
     let tap = CGEventTap::new(
         CGEventTapLocation::Session,
@@ -575,54 +562,51 @@ fn create_event_tap<'a>(
     )
     .map_err(|_| MacosCaptureCreationError::EventTapCreation)?;
 
-    // Hand the mach port pointer to the callback so it can re-enable
-    // the tap on TapDisabledByTimeout. The pointer is valid for the
-    // lifetime of `tap` (which lives on the event-tap thread until
-    // the run loop exits).
-    let port_ptr = tap.mach_port().as_concrete_TypeRef() as usize;
-    let _ = tap_mach_port.set(port_ptr);
-
     let tap_source: CFRunLoopSource = tap
         .mach_port()
         .create_runloop_source(0)
-        .expect("Failed creating loop source");
+        .map_err(|_| MacosCaptureCreationError::EventTapCreation)?;
 
     unsafe {
         CFRunLoop::get_current().add_source(&tap_source, kCFRunLoopCommonModes);
     }
 
-    Ok(tap)
+    Ok((tap, tap_source))
+}
+
+fn probe(tap: &CGEventTap) -> Probe {
+    let port = tap.mach_port().as_concrete_TypeRef() as *mut c_void;
+    Probe {
+        trusted: unsafe { AXIsProcessTrusted() },
+        enabled: unsafe { CGEventTapIsEnabled(port) },
+        secure_input: unsafe { IsSecureEventInputEnabled() } != 0,
+        uptime_ms: now_ms(),
+        wall_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64),
+    }
 }
 
 fn event_tap_thread(
-    client_state: Arc<Mutex<InputCaptureState>>,
-    event_tx: Sender<(Position, CaptureEvent)>,
-    notify_tx: Sender<ProducerEvent>,
-    ready: std::sync::mpsc::Sender<Result<CFRunLoop, MacosCaptureCreationError>>,
-    exit: oneshot::Sender<()>,
+    gate: Arc<Gate>,
+    state: InputCaptureState,
+    shutdown: Arc<AtomicBool>,
+    ready: std::sync::mpsc::Sender<Result<(), MacosCaptureCreationError>>,
 ) {
-    // Clone now: create_event_tap consumes notify_tx into its closure.
-    let display_notify_tx = notify_tx.clone();
-
-    let _tap = match create_event_tap(client_state, notify_tx, event_tx) {
+    let bounds_dirty = Arc::new(AtomicBool::new(false));
+    let (tap, tap_source) = match create_event_tap(gate.clone(), state, bounds_dirty.clone()) {
         Err(e) => {
-            ready.send(Err(e)).expect("channel closed");
+            let _ = ready.send(Err(e));
             return;
         }
-        Ok(tap) => {
-            let run_loop = CFRunLoop::get_current();
-            ready.send(Ok(run_loop)).expect("channel closed");
-            tap
-        }
+        Ok(tap) => tap,
     };
+    let _ = ready.send(Ok(()));
 
-    // Register a Quartz display-reconfiguration callback so the
-    // capture state's bounds get refreshed when the user plugs in a
-    // monitor, changes resolution, or rearranges displays. The
-    // callback runs on this thread's CFRunLoop. Box-leak the sender
-    // so the C side has a stable user_info pointer; reclaim it after
-    // the run loop exits.
-    let display_user_info = Box::into_raw(Box::new(display_notify_tx)) as *mut c_void;
+    // Register a Quartz display-reconfiguration callback so the capture
+    // bounds get refreshed when the displays change. The callback runs on
+    // this thread's CFRunLoop.
+    let display_user_info = Arc::as_ptr(&bounds_dirty) as *mut c_void;
     unsafe {
         CGDisplayRegisterReconfigurationCallback(
             display_reconfiguration_callback,
@@ -631,19 +615,40 @@ fn event_tap_thread(
     }
 
     log::debug!("running CFRunLoop...");
-    CFRunLoop::run_current();
+    let mut health = Health::new(probe(&tap));
+    // run in slices: `CFRunLoop::stop` is lost if it happens before the loop runs
+    while !shutdown.load(Ordering::SeqCst) {
+        CFRunLoop::run_in_mode(unsafe { kCFRunLoopDefaultMode }, HEALTH_INTERVAL, false);
+        match health.check(probe(&tap)) {
+            Verdict::Healthy => {}
+            Verdict::Release => {
+                log::info!("releasing capture: secure input enabled");
+                gate.release();
+            }
+            Verdict::Fail(failure) => {
+                log::error!("event tap unusable: {failure:?}");
+                gate.fail(failure);
+                break;
+            }
+        }
+    }
     log::debug!("event tap thread exiting!...");
 
     unsafe {
         CGDisplayRemoveReconfigurationCallback(display_reconfiguration_callback, display_user_info);
-        // Reclaim the leaked sender Box so we don't leak a tokio
-        // channel sender on every capture create/destroy cycle.
-        drop(Box::from_raw(
-            display_user_info as *mut Sender<ProducerEvent>,
-        ));
+        CFRunLoop::get_current().remove_source(&tap_source, kCFRunLoopCommonModes);
     }
+    // dropping the tap invalidates its mach port
+    drop(tap);
+}
 
-    let _ = exit.send(());
+/// releases an expired capture even if no input event arrives and the rest of
+/// the process hangs
+fn watchdog_thread(gate: Arc<Gate>, shutdown: Arc<AtomicBool>) {
+    while !shutdown.load(Ordering::SeqCst) {
+        gate.expire(now_ms());
+        thread::park_timeout(Duration::from_millis(WATCHDOG_INTERVAL_MS));
+    }
 }
 
 /// Quartz display-reconfiguration callback. Fires twice per change:
@@ -660,77 +665,73 @@ extern "C" fn display_reconfiguration_callback(_display: u32, flags: u32, user_i
     if user_info.is_null() {
         return;
     }
-    // SAFETY: user_info is a Box::into_raw of Sender<ProducerEvent>
-    // owned by `event_tap_thread`. It's valid for the lifetime of
-    // that thread; the registration is removed before the box is
-    // freed. The callback only fires while the run loop is running
-    // on that thread, so we know the box is live here.
-    let sender = unsafe { &*(user_info as *const Sender<ProducerEvent>) };
-    if let Err(e) = sender.blocking_send(ProducerEvent::DisplayReconfigured) {
-        log::warn!("failed to notify display reconfiguration: {e}");
-    }
+    // SAFETY: user_info points into the Arc held by `event_tap_thread`, which
+    // removes this registration before dropping it.
+    let bounds_dirty = unsafe { &*(user_info as *const AtomicBool) };
+    bounds_dirty.store(true, Ordering::SeqCst);
 }
 
 pub struct MacOSInputCapture {
-    event_rx: Receiver<(Position, CaptureEvent)>,
-    notify_tx: Sender<ProducerEvent>,
-    run_loop: CFRunLoop,
+    gate: Arc<Gate>,
+    event_rx: Receiver<Queued>,
+    shutdown: Arc<AtomicBool>,
+    threads: Vec<JoinHandle<()>>,
 }
 
 impl MacOSInputCapture {
     pub async fn new() -> Result<Self, MacosCaptureCreationError> {
         request_macos_capture_permissions()?;
 
-        let state = Arc::new(Mutex::new(InputCaptureState::new()?));
-        let (event_tx, event_rx) = mpsc::channel(32);
-        let (notify_tx, mut notify_rx) = mpsc::channel(32);
+        let gate = Arc::new(Gate::new(Box::new(MacCursor)));
+        let (event_tx, event_rx) = mpsc::channel(QUEUE_CAPACITY);
+        let state = InputCaptureState::new(Producer::new(event_tx))?;
+        let shutdown = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        let (tap_exit_tx, mut tap_exit_rx) = oneshot::channel();
 
-        unsafe {
-            configure_cf_settings()?;
+        // process wide, and leaks: only once, however often the tap is recreated
+        static CONFIGURED: AtomicBool = AtomicBool::new(false);
+        if !CONFIGURED.load(Ordering::SeqCst) {
+            unsafe {
+                configure_cf_settings()?;
+            }
+            CONFIGURED.store(true, Ordering::SeqCst);
         }
 
         log::info!("Enabling CGEvent tap");
-        let event_tap_thread_state = state.clone();
-        let event_tap_notify = notify_tx.clone();
-        thread::spawn(move || {
-            event_tap_thread(
-                event_tap_thread_state,
-                event_tx,
-                event_tap_notify,
-                ready_tx,
-                tap_exit_tx,
-            )
-        });
+        let mut capture = Self {
+            gate: gate.clone(),
+            event_rx,
+            shutdown: shutdown.clone(),
+            threads: vec![],
+        };
+        let watchdog = (gate.clone(), shutdown.clone());
+        capture.threads.push(thread::spawn(move || {
+            watchdog_thread(watchdog.0, watchdog.1)
+        }));
+        capture.threads.push(thread::spawn(move || {
+            event_tap_thread(gate, state, shutdown, ready_tx)
+        }));
 
         // wait for event tap creation result
-        let run_loop = ready_rx.recv().expect("channel closed")?;
+        ready_rx
+            .recv()
+            .map_err(|_| MacosCaptureCreationError::EventTapCreation)??;
 
-        let _tap_task: tokio::task::JoinHandle<()> = tokio::task::spawn_local(async move {
-            loop {
-                tokio::select! {
-                    producer_event = notify_rx.recv() => {
-                        let Some(producer_event) = producer_event else {
-                            break;
-                        };
-                        let mut state = state.lock().await;
-                        state.handle_producer_event(producer_event).await.unwrap_or_else(|e| {
-                            log::error!("Failed to handle producer event: {e}");
-                        })
-                    }
-                    _ = &mut tap_exit_rx => break,
-                }
+        Ok(capture)
+    }
+
+    /// release the capture and tear down both threads
+    fn shutdown(&mut self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.gate.release();
+        for thread in self.threads.drain(..) {
+            thread.thread().unpark();
+            if thread.join().is_err() {
+                log::error!("capture thread panicked");
             }
-            // show cursor
-            let _ = CGDisplay::show_cursor(&CGDisplay::main());
-        });
-
-        Ok(Self {
-            event_rx,
-            notify_tx,
-            run_loop,
-        })
+        }
+        // the tap may have grabbed once more before its thread stopped
+        self.gate.release();
     }
 }
 
@@ -768,43 +769,40 @@ fn request_input_monitoring_permission() -> bool {
 
 impl Drop for MacOSInputCapture {
     fn drop(&mut self) {
-        self.run_loop.stop();
+        self.shutdown();
     }
 }
 
 #[async_trait]
 impl Capture for MacOSInputCapture {
     async fn create(&mut self, pos: Position) -> Result<(), CaptureError> {
-        let notify_tx = self.notify_tx.clone();
-        tokio::task::spawn_local(async move {
-            log::debug!("creating capture, {pos}");
-            let _ = notify_tx.send(ProducerEvent::Create(pos)).await;
-            log::debug!("done !");
-        });
+        log::debug!("creating capture, {pos}");
+        self.gate.add_position(pos);
         Ok(())
     }
 
     async fn destroy(&mut self, pos: Position) -> Result<(), CaptureError> {
-        let notify_tx = self.notify_tx.clone();
-        tokio::task::spawn_local(async move {
-            log::debug!("destroying capture {pos}");
-            let _ = notify_tx.send(ProducerEvent::Destroy(pos)).await;
-            log::debug!("done !");
-        });
+        log::debug!("destroying capture {pos}");
+        self.gate.remove_position(pos);
         Ok(())
     }
 
     async fn release(&mut self) -> Result<(), CaptureError> {
-        let notify_tx = self.notify_tx.clone();
-        tokio::task::spawn_local(async move {
-            log::debug!("notifying Release");
-            let _ = notify_tx.send(ProducerEvent::Release).await;
-        });
+        self.gate.release_by_consumer();
         Ok(())
     }
 
     async fn terminate(&mut self) -> Result<(), CaptureError> {
+        self.shutdown();
         Ok(())
+    }
+
+    fn renew_lease(&mut self) {
+        self.gate.renew(now_ms());
+    }
+
+    fn set_release_bind(&mut self, keys: &[scancode::Linux]) {
+        self.gate.set_release_bind(keys.iter().map(|&k| k as u32));
     }
 }
 
@@ -812,10 +810,14 @@ impl Stream for MacOSInputCapture {
     type Item = Result<(Position, CaptureEvent), CaptureError>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match ready!(self.event_rx.poll_recv(cx)) {
-            None => Poll::Ready(None),
-            Some(e) => Poll::Ready(Some(Ok(e))),
-        }
+        let this = &mut *self;
+        let item = ready!(this.gate.poll(cx, &mut this.event_rx));
+        Poll::Ready(item.map(|r| {
+            r.map_err(|failure| match failure {
+                Failure::TapDisabled => CaptureError::EventTapDisabled,
+                Failure::PermissionRevoked => CaptureError::PermissionRevoked,
+            })
+        }))
     }
 }
 
@@ -838,12 +840,8 @@ extern "C" {
         seconds: CFTimeInterval,
     );
     fn CGPreflightListenEventAccess() -> bool;
-    /// Re-enable an event tap that was disabled by a
-    /// `kCGEventTapDisabledByTimeout` event. The Apple-documented
-    /// recovery path: see Quartz Event Services Reference. The `tap`
-    /// argument is a `CFMachPortRef`; we pass the raw pointer so we
-    /// can store it as `usize` for cross-thread sharing.
-    fn CGEventTapEnable(tap: *mut c_void, enable: bool);
+    /// `tap` is a `CFMachPortRef`
+    fn CGEventTapIsEnabled(tap: *mut c_void) -> bool;
 
     /// Register a callback invoked when the display configuration
     /// changes (monitor add/remove, resolution change, mirror,
@@ -861,6 +859,12 @@ extern "C" {
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> bool;
+}
+
+#[link(name = "Carbon", kind = "framework")]
+extern "C" {
+    /// `Boolean` from HIToolbox
+    fn IsSecureEventInputEnabled() -> u8;
 }
 
 unsafe fn configure_cf_settings() -> Result<(), MacosCaptureCreationError> {

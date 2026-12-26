@@ -333,7 +333,20 @@ under the "Incoming Connections" section.
 The fingerprint for authorization can be found under the general section of your *local* device.
 It is of the form "aa:bb:cc:..."
 
+The *local* device also has to authorize the *remote* device, so that input is only ever sent to a device
+you have verified. If it is not authorized yet, the local device asks for it on the first connection attempt.
+Note that an authorized device may also control the device it is authorized on.
+Removing an authorization stops input from being sent to that device.
+
 Authorized devices can be persisted using the configuration file (see [Configuration](#configuration)).
+
+Capture is released by holding the release bind (by default the left `Ctrl`, `Shift`, `Meta` and `Alt` keys),
+and automatically if the other device stops responding.
+
+On macOS the release bind also works while Lan Mouse itself is stuck, and local input is released within a second
+if it stops responding. Capture is also released on secure input (password fields, lock screen), and restarts by
+itself after sleep or after the system disabled it. If the accessibility permission is revoked, capture stays
+disabled; grant the permission again and reenable capture.
 
 If the device still can not be entered, make sure you have UDP port `4242` (or the one selected) opened up in your firewall.
 </details>
@@ -415,7 +428,8 @@ release_bind = [ "KeyA", "KeyS", "KeyD", "KeyF" ]
 port = 4242
 
 # list of authorized tls certificate fingerprints that
-# are accepted for incoming traffic
+# are accepted for incoming traffic and required of
+# devices input is sent to
 [authorized_fingerprints]
 "bc:05:ab:7a:a4:de:88:8c:2f:92:ac:bc:b8:49:b8:24:0d:44:b3:e6:a4:ef:d7:0b:6c:69:6d:77:53:0b:14:80" = "iridium"
 

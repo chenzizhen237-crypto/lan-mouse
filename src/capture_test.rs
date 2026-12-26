@@ -1,4 +1,7 @@
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use crate::config::Config;
 use clap::Args;
@@ -21,6 +24,7 @@ pub async fn run(config: Config, _args: TestCaptureArgs) -> Result<(), InputCapt
         input_capture.create(1, Position::Right).await?;
         input_capture.create(2, Position::Top).await?;
         input_capture.create(3, Position::Bottom).await?;
+        input_capture.set_release_bind(&config.release_bind());
         if let Err(e) = do_capture(&mut input_capture).await {
             log::warn!("{e} - recreating capture");
         }
@@ -29,11 +33,15 @@ pub async fn run(config: Config, _args: TestCaptureArgs) -> Result<(), InputCapt
 }
 
 async fn do_capture(input_capture: &mut InputCapture) -> Result<(), CaptureError> {
+    let mut heartbeat = tokio::time::interval(Duration::from_millis(100));
     loop {
-        let (client, event) = input_capture
-            .next()
-            .await
-            .ok_or(CaptureError::EndOfStream)??;
+        let (client, event) = tokio::select! {
+            _ = heartbeat.tick() => {
+                input_capture.renew_lease();
+                continue;
+            }
+            event = input_capture.next() => event.ok_or(CaptureError::EndOfStream)??,
+        };
         let pos = match client {
             0 | 4 => Position::Left,
             1 => Position::Right,

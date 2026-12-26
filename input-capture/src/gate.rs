@@ -1,0 +1,742 @@
+//! Decides whether local input may be captured, independently of any OS API.
+//!
+//! The thread that intercepts local input must never wait: not for a lock, a
+//! channel or the task that consumes its events. Everything it shares with the
+//! rest of the program lives here, in atomics and a non-blocking queue.
+//!
+//! Capture is only possible while the consumer keeps renewing a lease. When it
+//! stops, whoever notices first (the interception callback or a watchdog
+//! thread) releases the capture without the consumer's help.
+//!
+//! Every capture session has a generation, so that events and release requests
+//! belonging to an older session cannot affect a newer one.
+//!
+//! All times are milliseconds of an arbitrary monotonic clock and are passed in
+//! by the caller.
+
+use std::{
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::SeqCst},
+    task::{Context, Poll},
+};
+
+use futures::task::AtomicWaker;
+use input_event::{Event, PointerEvent};
+use tokio::sync::mpsc::{Receiver, Sender};
+
+use crate::{CaptureEvent, Position};
+
+/// how long a capture survives without the consumer renewing the lease
+pub(crate) const LEASE_TTL_MS: u64 = 500;
+/// how often the watchdog looks for an expired lease
+pub(crate) const WATCHDOG_INTERVAL_MS: u64 = 50;
+/// number of events that may be in flight to the consumer
+pub(crate) const QUEUE_CAPACITY: usize = 256;
+
+/// enough bits for every evdev key and button code
+const KEY_WORDS: usize = 12;
+
+pub(crate) trait Cursor: Send + Sync {
+    /// hide the cursor when a capture starts
+    fn hide(&self);
+    /// make the cursor visible and movable again
+    fn show(&self);
+}
+
+/// why the interception stopped working for good
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Failure {
+    /// the interception was disabled and has to be created anew
+    TapDisabled = 1,
+    /// the permission to intercept input was withdrawn
+    PermissionRevoked = 2,
+}
+
+pub(crate) struct Queued {
+    generation: u64,
+    pos: Position,
+    event: CaptureEvent,
+}
+
+fn encode(generation: u64, pos: Position) -> u64 {
+    let pos = match pos {
+        Position::Left => 0,
+        Position::Right => 1,
+        Position::Top => 2,
+        Position::Bottom => 3,
+    };
+    generation << 2 | pos
+}
+
+fn decode(session: u64) -> Option<(u64, Position)> {
+    if session == 0 {
+        return None;
+    }
+    let pos = match session & 3 {
+        0 => Position::Left,
+        1 => Position::Right,
+        2 => Position::Top,
+        _ => Position::Bottom,
+    };
+    Some((session >> 2, pos))
+}
+
+pub(crate) struct Gate {
+    cursor: Box<dyn Cursor>,
+    /// the active capture session, 0 if there is none
+    session: AtomicU64,
+    last_generation: AtomicU64,
+    lease_deadline: AtomicU64,
+    /// session which was released without the consumer asking for it
+    released: AtomicU64,
+    /// events of this generation and older ones are discarded
+    stale: AtomicU64,
+    /// newest generation the consumer has received an event of
+    delivered: AtomicU64,
+    failure: AtomicU8,
+    failure_reported: AtomicBool,
+    positions: AtomicU8,
+    release_bind: [AtomicU64; KEY_WORDS],
+    waker: AtomicWaker,
+}
+
+impl Gate {
+    pub(crate) fn new(cursor: Box<dyn Cursor>) -> Self {
+        Self {
+            cursor,
+            session: Default::default(),
+            last_generation: Default::default(),
+            lease_deadline: Default::default(),
+            released: Default::default(),
+            stale: Default::default(),
+            delivered: Default::default(),
+            failure: Default::default(),
+            failure_reported: Default::default(),
+            positions: Default::default(),
+            release_bind: Default::default(),
+            waker: Default::default(),
+        }
+    }
+
+    /// Called by the consumer to prove that it is still making progress. An
+    /// expired lease releases the capture before a new one begins.
+    pub(crate) fn renew(&self, now: u64) {
+        self.expire(now);
+        self.lease_deadline.store(now + LEASE_TTL_MS, SeqCst);
+    }
+
+    fn lease_valid(&self, now: u64) -> bool {
+        now < self.lease_deadline.load(SeqCst)
+    }
+
+    /// release the capture if the lease ran out
+    pub(crate) fn expire(&self, now: u64) {
+        if !self.lease_valid(now) && self.release() {
+            log::warn!("capture lease expired: releasing local input");
+        }
+    }
+
+    /// Start a capture session. Refused without a valid lease, so that a hung
+    /// consumer cannot capture local input in the first place.
+    ///
+    /// Must only be called from the interception thread.
+    pub(crate) fn grab(&self, pos: Position, now: u64) -> Option<u64> {
+        if !self.lease_valid(now)
+            || self.failure.load(SeqCst) != 0
+            || self.session.load(SeqCst) != 0
+        {
+            return None;
+        }
+        let generation = self.last_generation.fetch_add(1, SeqCst) + 1;
+        // hide before publishing the session: whoever releases it shows the
+        // cursor again, which must happen after this
+        self.cursor.hide();
+        self.session.store(encode(generation, pos), SeqCst);
+        Some(generation)
+    }
+
+    pub(crate) fn session(&self) -> Option<(u64, Position)> {
+        decode(self.session.load(SeqCst))
+    }
+
+    /// Release the capture without the consumer having asked for it. The
+    /// consumer is told through [`Gate::poll`], which does not depend on free
+    /// space in the event queue.
+    pub(crate) fn release(&self) -> bool {
+        let session = self.session.swap(0, SeqCst);
+        let Some((generation, _)) = decode(session) else {
+            return false;
+        };
+        self.stale.fetch_max(generation, SeqCst);
+        self.released.store(session, SeqCst);
+        self.cursor.show();
+        self.waker.wake();
+        true
+    }
+
+    /// Release on behalf of the consumer. A session the consumer has not heard
+    /// of yet is left alone: the request was meant for an older one.
+    pub(crate) fn release_by_consumer(&self) {
+        let session = self.session.load(SeqCst);
+        let delivered = self.delivered.load(SeqCst);
+        match decode(session) {
+            Some((generation, _)) if generation <= delivered => {
+                if self
+                    .session
+                    .compare_exchange(session, 0, SeqCst, SeqCst)
+                    .is_ok()
+                {
+                    self.stale.fetch_max(generation, SeqCst);
+                    self.cursor.show();
+                }
+            }
+            Some(_) => {}
+            None => {
+                self.stale.fetch_max(delivered, SeqCst);
+            }
+        }
+    }
+
+    pub(crate) fn fail(&self, failure: Failure) {
+        let _ = self
+            .failure
+            .compare_exchange(0, failure as u8, SeqCst, SeqCst);
+        self.release();
+        self.waker.wake();
+    }
+
+    pub(crate) fn add_position(&self, pos: Position) {
+        self.positions.fetch_or(1 << encode(0, pos), SeqCst);
+    }
+
+    pub(crate) fn remove_position(&self, pos: Position) {
+        self.positions.fetch_and(!(1 << encode(0, pos)), SeqCst);
+        if matches!(self.session(), Some((_, p)) if p == pos) {
+            self.release();
+        }
+    }
+
+    pub(crate) fn has_position(&self, pos: Position) -> bool {
+        self.positions.load(SeqCst) & (1 << encode(0, pos)) != 0
+    }
+
+    pub(crate) fn set_release_bind(&self, codes: impl IntoIterator<Item = u32>) {
+        let mut bind = Keys::default();
+        codes.into_iter().for_each(|c| bind.insert(c));
+        for (word, value) in self.release_bind.iter().zip(bind.0) {
+            word.store(value, SeqCst);
+        }
+    }
+
+    /// next item for the consumer
+    pub(crate) fn poll(
+        &self,
+        cx: &mut Context<'_>,
+        rx: &mut Receiver<Queued>,
+    ) -> Poll<Option<Result<(Position, CaptureEvent), Failure>>> {
+        // register first, so that nothing happening below is missed
+        self.waker.register(cx.waker());
+        if let Some((_, pos)) = decode(self.released.swap(0, SeqCst)) {
+            return Poll::Ready(Some(Ok((pos, CaptureEvent::Released))));
+        }
+        let failure = match self.failure.load(SeqCst) {
+            0 => None,
+            1 => Some(Failure::TapDisabled),
+            _ => Some(Failure::PermissionRevoked),
+        };
+        if let Some(failure) = failure {
+            return match self.failure_reported.swap(true, SeqCst) {
+                false => Poll::Ready(Some(Err(failure))),
+                true => Poll::Pending,
+            };
+        }
+        loop {
+            match rx.poll_recv(cx) {
+                Poll::Ready(Some(q)) if q.generation <= self.stale.load(SeqCst) => continue,
+                Poll::Ready(Some(q)) => {
+                    self.delivered.fetch_max(q.generation, SeqCst);
+                    return Poll::Ready(Some(Ok((q.pos, q.event))));
+                }
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
+/// sending half of the event queue, owned by the interception thread
+pub(crate) struct Producer {
+    tx: Sender<Queued>,
+    /// motion which did not fit into the queue: generation, dx, dy
+    motion: Option<(u64, f64, f64)>,
+}
+
+impl Producer {
+    pub(crate) fn new(tx: Sender<Queued>) -> Self {
+        Self { tx, motion: None }
+    }
+
+    /// Queue an event without ever blocking. If the queue is full, motion is
+    /// coalesced and scrolling dropped. Losing anything else would leave the
+    /// peer in a wrong state, so the capture is released instead.
+    pub(crate) fn send(
+        &mut self,
+        gate: &Gate,
+        generation: u64,
+        pos: Position,
+        mut event: CaptureEvent,
+    ) {
+        let pending = self.motion.take().filter(|m| m.0 == generation);
+        let queue = |event| Queued {
+            generation,
+            pos,
+            event,
+        };
+
+        if let CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { dx, dy, .. })) = &mut event
+        {
+            if let Some((_, x, y)) = pending {
+                *dx += x;
+                *dy += y;
+            }
+            let (dx, dy) = (*dx, *dy);
+            if self.tx.try_send(queue(event)).is_err() {
+                self.motion = Some((generation, dx, dy));
+            }
+            return;
+        }
+
+        // keep the order of motion relative to clicks
+        if let Some((_, dx, dy)) = pending {
+            let motion = PointerEvent::Motion { time: 0, dx, dy };
+            let motion = queue(CaptureEvent::Input(Event::Pointer(motion)));
+            if self.tx.try_send(motion).is_err() {
+                self.motion = pending;
+            }
+        }
+
+        let droppable = matches!(
+            event,
+            CaptureEvent::Input(Event::Pointer(
+                PointerEvent::Axis { .. } | PointerEvent::AxisDiscrete120 { .. }
+            ))
+        );
+        if self.tx.try_send(queue(event)).is_err() && !droppable && gate.release() {
+            log::warn!("event queue full: releasing local input");
+        }
+    }
+}
+
+/// a set of evdev key and button codes
+#[derive(Clone, Copy, Debug, Default)]
+struct Keys([u64; KEY_WORDS]);
+
+impl Keys {
+    fn bit(code: u32) -> Option<(usize, u64)> {
+        let word = code as usize / 64;
+        (word < KEY_WORDS).then(|| (word, 1 << (code % 64)))
+    }
+
+    fn insert(&mut self, code: u32) {
+        if let Some((w, b)) = Self::bit(code) {
+            self.0[w] |= b;
+        }
+    }
+
+    fn remove(&mut self, code: u32) -> bool {
+        let Some((w, b)) = Self::bit(code) else {
+            return false;
+        };
+        let was_set = self.0[w] & b != 0;
+        self.0[w] &= !b;
+        was_set
+    }
+
+    fn contains(&self, code: u32) -> bool {
+        Self::bit(code).is_some_and(|(w, b)| self.0[w] & b != 0)
+    }
+}
+
+/// Which side saw each held key go down, so that the matching release goes to
+/// the same one, even if the capture started or ended in between.
+#[derive(Debug, Default)]
+pub(crate) struct Held {
+    /// keys whose press reached the local system
+    local: Keys,
+    /// keys whose press was withheld from the local system
+    swallowed: Keys,
+}
+
+impl Held {
+    /// returns whether the press must be withheld from the local system
+    pub(crate) fn press(&mut self, code: u32, capturing: bool, repeat: bool) -> bool {
+        if capturing {
+            if !(repeat && self.local.contains(code)) {
+                self.swallowed.insert(code);
+            }
+            true
+        } else if repeat && self.swallowed.contains(code) {
+            true
+        } else {
+            self.swallowed.remove(code);
+            self.local.insert(code);
+            false
+        }
+    }
+
+    /// Returns whether the release must be withheld from the local system.
+    ///
+    /// Modifier changes describe the current state of the keyboard, so outside
+    /// of a capture they are always passed on.
+    pub(crate) fn release(&mut self, code: u32, capturing: bool, modifier: bool) -> bool {
+        let swallowed = self.swallowed.remove(code);
+        let local = self.local.remove(code);
+        if capturing {
+            !local
+        } else {
+            swallowed && !modifier
+        }
+    }
+
+    /// whether every key of the release bind is held down
+    pub(crate) fn release_bind_held(&self, gate: &Gate) -> bool {
+        let mut any = false;
+        let all = gate.release_bind.iter().enumerate().all(|(i, word)| {
+            let bind = word.load(SeqCst);
+            any |= bind != 0;
+            (self.local.0[i] | self.swallowed.0[i]) & bind == bind
+        });
+        any && all
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use input_event::{BTN_LEFT, KeyboardEvent};
+    use std::{
+        sync::{Arc, atomic::AtomicI64},
+        task::{Wake, Waker},
+    };
+    use tokio::sync::mpsc;
+
+    #[derive(Clone, Default)]
+    struct FakeCursor(Arc<AtomicI64>);
+
+    impl Cursor for FakeCursor {
+        fn hide(&self) {
+            self.0.fetch_add(1, SeqCst);
+        }
+        fn show(&self) {
+            self.0.fetch_sub(1, SeqCst);
+        }
+    }
+
+    impl FakeCursor {
+        /// hide calls not yet balanced by a show call
+        fn hidden(&self) -> i64 {
+            self.0.load(SeqCst)
+        }
+    }
+
+    #[derive(Default)]
+    struct Woken(AtomicBool);
+
+    impl Wake for Woken {
+        fn wake(self: Arc<Self>) {
+            self.0.store(true, SeqCst);
+        }
+    }
+
+    type Item = Poll<Option<Result<(Position, CaptureEvent), Failure>>>;
+
+    struct Fixture {
+        gate: Gate,
+        cursor: FakeCursor,
+        producer: Producer,
+        rx: Receiver<Queued>,
+        woken: Arc<Woken>,
+    }
+
+    impl Fixture {
+        fn new(capacity: usize) -> Self {
+            let cursor = FakeCursor::default();
+            let gate = Gate::new(Box::new(cursor.clone()));
+            let (tx, rx) = mpsc::channel(capacity);
+            Self {
+                gate,
+                cursor,
+                producer: Producer::new(tx),
+                rx,
+                woken: Default::default(),
+            }
+        }
+
+        fn poll(&mut self) -> Item {
+            let waker = Waker::from(self.woken.clone());
+            self.gate
+                .poll(&mut Context::from_waker(&waker), &mut self.rx)
+        }
+
+        fn grab(&mut self, now: u64) -> u64 {
+            let generation = self.gate.grab(Position::Left, now).expect("grab");
+            self.send(generation, CaptureEvent::Begin);
+            generation
+        }
+
+        fn send(&mut self, generation: u64, event: CaptureEvent) {
+            self.producer
+                .send(&self.gate, generation, Position::Left, event);
+        }
+    }
+
+    fn ready(event: CaptureEvent) -> Item {
+        Poll::Ready(Some(Ok((Position::Left, event))))
+    }
+
+    fn key(key: u32, state: u8) -> CaptureEvent {
+        CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key {
+            time: 0,
+            key,
+            state,
+        }))
+    }
+
+    fn motion(dx: f64, dy: f64) -> CaptureEvent {
+        CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { time: 0, dx, dy }))
+    }
+
+    #[test]
+    fn nothing_is_captured_before_the_first_renewal() {
+        let f = Fixture::new(8);
+        assert_eq!(f.gate.grab(Position::Left, 0), None);
+        assert_eq!(f.cursor.hidden(), 0);
+    }
+
+    #[test]
+    fn renewed_lease_keeps_the_capture() {
+        let mut f = Fixture::new(8);
+        f.gate.renew(0);
+        f.grab(1);
+        for now in (100..5_000).step_by(100) {
+            f.gate.expire(now);
+            f.gate.renew(now);
+        }
+        assert!(f.gate.session().is_some());
+        assert_eq!(f.cursor.hidden(), 1);
+    }
+
+    #[test]
+    fn stopped_consumer_loses_the_capture_within_the_lease() {
+        let mut f = Fixture::new(8);
+        f.gate.renew(1_000);
+        f.grab(1_001);
+        // the consumer never runs again, only the watchdog does
+        let released = (1_000..)
+            .step_by(WATCHDOG_INTERVAL_MS as usize)
+            .find(|&now| {
+                f.gate.expire(now);
+                f.gate.session().is_none()
+            })
+            .expect("released");
+        assert!(released - 1_000 <= LEASE_TTL_MS + WATCHDOG_INTERVAL_MS);
+        assert_eq!(f.cursor.hidden(), 0);
+        // and nothing gets captured again
+        assert_eq!(f.gate.grab(Position::Left, released + 10), None);
+    }
+
+    #[test]
+    fn late_renewal_does_not_revive_an_expired_capture() {
+        let mut f = Fixture::new(8);
+        f.gate.renew(0);
+        f.grab(1);
+        f.gate.renew(LEASE_TTL_MS + 1);
+        assert_eq!(f.gate.session(), None);
+        assert_eq!(f.poll(), ready(CaptureEvent::Released));
+        assert_eq!(f.poll(), Poll::Pending);
+    }
+
+    #[test]
+    fn full_queue_releases_on_a_lost_key_event() {
+        let mut f = Fixture::new(2);
+        f.gate.renew(0);
+        let generation = f.grab(1);
+        f.send(generation, key(30, 1));
+        assert_eq!(f.poll(), ready(CaptureEvent::Begin));
+        f.send(generation, key(31, 1));
+        assert!(f.gate.session().is_some());
+        // does not fit
+        f.send(generation, key(30, 0));
+        assert_eq!(f.gate.session(), None);
+        assert_eq!(f.cursor.hidden(), 0);
+        // the release arrives although the queue is full, and what is still
+        // queued of that session is discarded
+        assert!(f.woken.0.load(SeqCst));
+        assert_eq!(f.poll(), ready(CaptureEvent::Released));
+        assert_eq!(f.poll(), Poll::Pending);
+    }
+
+    #[test]
+    fn full_queue_coalesces_motion_and_drops_scrolling() {
+        let mut f = Fixture::new(1);
+        f.gate.renew(0);
+        let generation = f.grab(1);
+        f.send(generation, motion(1.0, 2.0));
+        f.send(generation, motion(3.0, 4.0));
+        f.send(
+            generation,
+            CaptureEvent::Input(Event::Pointer(PointerEvent::AxisDiscrete120 {
+                axis: 0,
+                value: 120,
+            })),
+        );
+        assert!(f.gate.session().is_some());
+        assert_eq!(f.poll(), ready(CaptureEvent::Begin));
+        f.send(generation, motion(1.0, 1.0));
+        assert_eq!(f.poll(), ready(motion(5.0, 7.0)));
+    }
+
+    #[test]
+    fn full_queue_releases_on_a_lost_button_event() {
+        let mut f = Fixture::new(1);
+        f.gate.renew(0);
+        let generation = f.grab(1);
+        f.send(
+            generation,
+            CaptureEvent::Input(Event::Pointer(PointerEvent::Button {
+                time: 0,
+                button: BTN_LEFT,
+                state: 0,
+            })),
+        );
+        assert_eq!(f.gate.session(), None);
+    }
+
+    #[test]
+    fn events_of_an_old_capture_do_not_reach_the_consumer() {
+        let mut f = Fixture::new(8);
+        f.gate.renew(0);
+        let old = f.grab(1);
+        f.gate.release();
+        f.grab(2);
+        assert_eq!(f.poll(), ready(CaptureEvent::Released));
+        // only the new `Begin` is left
+        assert_eq!(f.poll(), ready(CaptureEvent::Begin));
+        // a straggler from the old session
+        f.send(old, key(30, 1));
+        assert_eq!(f.poll(), Poll::Pending);
+    }
+
+    #[test]
+    fn stale_release_request_does_not_affect_a_new_capture() {
+        let mut f = Fixture::new(8);
+        f.gate.renew(0);
+        f.grab(1);
+        assert_eq!(f.poll(), ready(CaptureEvent::Begin));
+        f.gate.release();
+        f.grab(2);
+        // the consumer still answers to the first session
+        f.gate.release_by_consumer();
+        assert!(f.gate.session().is_some());
+        assert_eq!(f.poll(), ready(CaptureEvent::Released));
+        assert_eq!(f.poll(), ready(CaptureEvent::Begin));
+        f.gate.release_by_consumer();
+        assert_eq!(f.gate.session(), None);
+        assert_eq!(f.cursor.hidden(), 0);
+        // the consumer asked for this one, so it is not reported back
+        assert_eq!(f.poll(), Poll::Pending);
+    }
+
+    #[test]
+    fn events_queued_before_a_consumer_release_are_discarded() {
+        let mut f = Fixture::new(8);
+        f.gate.renew(0);
+        let generation = f.grab(1);
+        f.send(generation, key(30, 1));
+        assert_eq!(f.poll(), ready(CaptureEvent::Begin));
+        f.gate.release_by_consumer();
+        assert_eq!(f.poll(), Poll::Pending);
+    }
+
+    #[test]
+    fn removing_the_captured_position_releases() {
+        let mut f = Fixture::new(8);
+        f.gate.add_position(Position::Left);
+        f.gate.add_position(Position::Top);
+        f.gate.renew(0);
+        f.grab(1);
+        f.gate.remove_position(Position::Top);
+        assert!(f.gate.session().is_some());
+        f.gate.remove_position(Position::Left);
+        assert_eq!(f.gate.session(), None);
+        assert!(!f.gate.has_position(Position::Left));
+    }
+
+    #[test]
+    fn failure_releases_and_is_reported_after_the_release() {
+        let mut f = Fixture::new(8);
+        f.gate.renew(0);
+        f.grab(1);
+        f.gate.fail(Failure::TapDisabled);
+        assert_eq!(f.cursor.hidden(), 0);
+        assert_eq!(f.gate.grab(Position::Left, 2), None);
+        assert_eq!(f.poll(), ready(CaptureEvent::Released));
+        assert_eq!(f.poll(), Poll::Ready(Some(Err(Failure::TapDisabled))));
+        assert_eq!(f.poll(), Poll::Pending);
+    }
+
+    #[test]
+    fn release_bind_is_detected_without_the_consumer() {
+        let f = Fixture::new(8);
+        let mut held = Held::default();
+        // an empty bind never matches
+        assert!(!held.release_bind_held(&f.gate));
+        f.gate.set_release_bind([29, 42, 125]);
+        // one of the keys was already held before the capture started
+        held.press(29, false, false);
+        held.press(42, true, false);
+        assert!(!held.release_bind_held(&f.gate));
+        held.press(125, true, false);
+        assert!(held.release_bind_held(&f.gate));
+        held.release(42, true, true);
+        assert!(!held.release_bind_held(&f.gate));
+    }
+
+    #[test]
+    fn key_held_across_a_release_leaves_no_orphan() {
+        let mut held = Held::default();
+        // pressed while capturing: the local system never saw it
+        assert!(held.press(30, true, false));
+        // capture released, key repeats and is then let go
+        assert!(held.press(30, false, true));
+        assert!(held.release(30, false, false));
+        // the next press is a normal one again
+        assert!(!held.press(30, false, false));
+        assert!(!held.release(30, false, false));
+    }
+
+    #[test]
+    fn key_held_into_a_capture_is_not_left_stuck() {
+        let mut held = Held::default();
+        assert!(!held.press(30, false, false));
+        // capture starts, the key repeats towards the peer only
+        assert!(held.press(30, true, true));
+        // the local system saw it go down, so it must see it go up
+        assert!(!held.release(30, true, false));
+    }
+
+    #[test]
+    fn a_missed_key_up_does_not_swallow_the_next_press() {
+        let mut held = Held::default();
+        held.press(30, true, false);
+        // the release was never intercepted, e.g. during secure input
+        assert!(!held.press(30, false, false));
+        assert!(!held.release(30, false, false));
+    }
+
+    #[test]
+    fn modifier_changes_are_never_withheld_outside_a_capture() {
+        let mut held = Held::default();
+        assert!(held.press(29, true, false));
+        assert!(!held.release(29, false, true));
+    }
+}

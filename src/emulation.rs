@@ -1,5 +1,6 @@
 use crate::config::local_commit;
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
+use crate::peer_health::{PeerSilence, SilenceAction};
 use futures::StreamExt;
 use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError, WindowIdentifier};
 use input_event::Event;
@@ -16,8 +17,14 @@ use std::{
 use tokio::{
     select,
     task::{JoinHandle, spawn_local},
+    time::MissedTickBehavior,
 };
 use tokio_util::sync::CancellationToken;
+
+/// how often to look for peers which stopped sending
+const SILENCE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+/// Emulation taking longer than this for a single event counts as hung.
+const EMULATION_TIMEOUT: Duration = Duration::from_millis(300);
 
 /// emulation handling events received from a listener
 pub(crate) struct Emulation {
@@ -142,15 +149,17 @@ struct ListenTask {
 
 impl ListenTask {
     async fn run(mut self) {
-        let mut interval = tokio::time::interval(Duration::from_secs(5));
-        let mut last_response = HashMap::new();
+        let mut interval = tokio::time::interval(SILENCE_CHECK_INTERVAL);
+        interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut peers: HashMap<SocketAddr, PeerSilence> = HashMap::new();
         let mut rejected_connections = HashMap::new();
         loop {
             select! {
                 e = self.listener.next() => {match e {
                     Some(ListenEvent::Msg { event, addr }) => {
                         log::trace!("{event} <-<-<-<-<- {addr}");
-                        last_response.insert(addr, Instant::now());
+                        let now = Instant::now();
+                        peers.entry(addr).or_insert_with(|| PeerSilence::new(now)).heard(now);
                         match event {
                             ProtoEvent::Enter(pos) => {
                                 if let Some(fingerprint) = self.listener.get_certificate_fingerprint(addr).await {
@@ -165,7 +174,7 @@ impl ListenTask {
                                 self.listener.reply(addr, ProtoEvent::Ack(0)).await;
                             }
                             ProtoEvent::Input(event) => self.emulation_proxy.consume(event, addr),
-                            ProtoEvent::Ping => self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.emulation_active.get())).await,
+                            ProtoEvent::Ping => self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.responsive())).await,
                             // Peer's version handshake reply (or proactive Hello
                             // from an older main build). We already sent our own
                             // Hello on Accept, so record the peer's commit without
@@ -207,14 +216,20 @@ impl ListenTask {
                     EmulationRequest::Terminate => break,
                 },
                 _ = interval.tick() => {
-                    last_response.retain(|&addr,instant| {
-                        if instant.elapsed() > Duration::from_secs(1) {
+                    let now = Instant::now();
+                    peers.retain(|&addr, peer| match peer.check(now) {
+                        None => true,
+                        Some(SilenceAction::ReleaseKeys) => {
                             log::warn!("releasing keys: {addr} not responding!");
+                            // created again by the next input event
+                            self.emulation_proxy.remove(addr);
+                            true
+                        }
+                        Some(SilenceAction::Disconnect) => {
+                            log::warn!("{addr} is gone");
                             self.emulation_proxy.remove(addr);
                             self.event_tx.send(EmulationEvent::Disconnected { addr }).expect("channel closed");
                             false
-                        } else {
-                            true
                         }
                     });
                 }
@@ -229,6 +244,8 @@ impl ListenTask {
 /// discarding events when it is disabled
 pub(crate) struct EmulationProxy {
     emulation_active: Rc<Cell<bool>>,
+    /// since when the current event is being emulated
+    busy_since: Rc<Cell<Option<Instant>>>,
     exit_requested: Rc<Cell<bool>>,
     request_tx: Sender<ProxyRequest>,
     event_rx: Receiver<EmulationEvent>,
@@ -252,8 +269,10 @@ impl EmulationProxy {
         let (event_tx, event_rx) = channel();
         let emulation_active = Rc::new(Cell::new(false));
         let exit_requested = Rc::new(Cell::new(false));
+        let busy_since = Rc::new(Cell::new(None));
         let emulation_task = EmulationTask {
             backend,
+            busy_since: busy_since.clone(),
             exit_requested: exit_requested.clone(),
             request_rx,
             event_tx,
@@ -265,11 +284,21 @@ impl EmulationProxy {
         let task = spawn_local(emulation_task.run());
         Self {
             emulation_active,
+            busy_since,
             exit_requested,
             request_tx,
             task,
             event_rx,
         }
+    }
+
+    /// whether events sent to us are currently being emulated
+    fn responsive(&self) -> bool {
+        self.emulation_active.get()
+            && self
+                .busy_since
+                .get()
+                .is_none_or(|since| since.elapsed() < EMULATION_TIMEOUT)
     }
 
     async fn event(&mut self) -> EmulationEvent {
@@ -315,6 +344,7 @@ impl EmulationProxy {
 
 struct EmulationTask {
     backend: Option<input_emulation::Backend>,
+    busy_since: Rc<Cell<Option<Instant>>>,
     exit_requested: Rc<Cell<bool>>,
     request_rx: Receiver<ProxyRequest>,
     event_tx: Sender<EmulationEvent>,
@@ -410,7 +440,10 @@ impl EmulationTask {
                                 handle
                             }
                         };
-                        emulation.consume(event, handle).await?;
+                        self.busy_since.set(Some(Instant::now()));
+                        let result = emulation.consume(event, handle).await;
+                        self.busy_since.set(None);
+                        result?;
                     },
                     ProxyRequest::Remove(addr) => {
                         if let Some(handle) = self.handles.remove(&addr) {

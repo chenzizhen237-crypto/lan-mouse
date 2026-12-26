@@ -12,4 +12,6 @@ pub mod emulation_test;
 mod listen;
 #[cfg(windows)]
 pub mod logging;
+mod peer_health;
+mod recovery;
 pub mod service;

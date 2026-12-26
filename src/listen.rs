@@ -57,11 +57,21 @@ pub(crate) struct LanMouseListener {
     port_changed: Receiver<Result<u16, ListenerCreationError>>,
 }
 
-type VerifyPeerCertificateFn = Arc<
+pub(crate) type VerifyPeerCertificateFn = Arc<
     dyn (Fn(&[Vec<u8>], &[CertificateDer<'static>]) -> Result<(), webrtc_dtls::Error>)
         + Send
         + Sync,
 >;
+
+pub(crate) fn server_config(cert: Certificate, verify_peer: VerifyPeerCertificateFn) -> Config {
+    Config {
+        certificates: vec![cert],
+        extended_master_secret: ExtendedMasterSecretType::Require,
+        client_auth: RequireAnyClientCert,
+        verify_peer_certificate: Some(verify_peer),
+        ..Default::default()
+    }
+}
 
 impl LanMouseListener {
     pub(crate) async fn new(
@@ -75,9 +85,9 @@ impl LanMouseListener {
         let connection_attempts: Arc<Mutex<VecDeque<String>>> = Default::default();
 
         let authorized = authorized_keys.clone();
-        let verify_peer_certificate: Option<VerifyPeerCertificateFn> = {
+        let verify_peer_certificate: VerifyPeerCertificateFn = {
             let connection_attempts = connection_attempts.clone();
-            Some(Arc::new(
+            Arc::new(
                 move |certs: &[Vec<u8>], _chains: &[CertificateDer<'static>]| {
                     // Not ErrVerifyDataMismatch: the accept loop would pop
                     // an unrelated entry from `connection_attempts`.
@@ -109,15 +119,9 @@ impl LanMouseListener {
                         Err(webrtc_dtls::Error::ErrVerifyDataMismatch)
                     }
                 },
-            ))
+            )
         };
-        let cfg = Config {
-            certificates: vec![cert.clone()],
-            extended_master_secret: ExtendedMasterSecretType::Require,
-            client_auth: RequireAnyClientCert,
-            verify_peer_certificate,
-            ..Default::default()
-        };
+        let cfg = server_config(cert, verify_peer_certificate);
 
         let listen_addr = SocketAddr::new("0.0.0.0".parse().expect("invalid ip"), port);
         let mut listener = listen(listen_addr, cfg.clone()).await?;
