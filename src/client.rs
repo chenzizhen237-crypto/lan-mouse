@@ -7,13 +7,18 @@ use std::{
 
 use slab::Slab;
 
-use lan_mouse_ipc::{ClientConfig, ClientHandle, ClientState, Position, layout::Point};
+use lan_mouse_ipc::{
+    ClientConfig, ClientHandle, ClientState, Position,
+    layout::{Point, Rect},
+};
 
 use crate::config::ConfigClient;
 
 #[derive(Clone, Default)]
 pub struct ClientManager {
     clients: Rc<RefCell<Slab<(ClientConfig, ClientState)>>>,
+    /// clients whose displays have changed
+    resized: Rc<RefCell<HashSet<ClientHandle>>>,
 }
 
 impl ClientManager {
@@ -316,6 +321,21 @@ impl ClientManager {
         if let Some((_, s)) = self.clients.borrow_mut().get_mut(handle as usize) {
             s.peer_commit = commit;
         }
+    }
+
+    /// The client told about its displays, empty if it does not know them.
+    pub(crate) fn set_displays(&self, handle: ClientHandle, displays: Vec<Rect>) {
+        if let Some((_, s)) = self.clients.borrow_mut().get_mut(handle as usize) {
+            if s.displays != displays {
+                s.displays = displays;
+                self.resized.borrow_mut().insert(handle);
+            }
+        }
+    }
+
+    /// Clients whose displays have changed since the last call.
+    pub(crate) fn take_resized(&self) -> HashSet<ClientHandle> {
+        self.resized.take()
     }
 
     pub(crate) fn active_addr(&self, handle: ClientHandle) -> Option<SocketAddr> {

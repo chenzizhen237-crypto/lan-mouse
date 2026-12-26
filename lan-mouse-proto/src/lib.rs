@@ -153,6 +153,12 @@ pub enum EventType {
     LeaveAt,
 }
 
+impl From<Position> for ProtoEvent {
+    fn from(pos: Position) -> Self {
+        Self::Enter(pos)
+    }
+}
+
 impl ProtoEvent {
     /// whether a session begins with this
     pub fn is_enter(&self) -> bool {

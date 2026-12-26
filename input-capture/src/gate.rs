@@ -8,8 +8,8 @@
 //! stops, whoever notices first (the interception callback or a watchdog
 //! thread) releases the capture without the consumer's help.
 //!
-//! A position is closed until the consumer opens it. Crossing a closed position
-//! is reported, but leaves local input alone.
+//! There is a [`Slot`] for each capture. It is closed until the consumer opens it.
+//! Crossing the edge of a closed one is reported, but leaves local input alone.
 //!
 //! Every capture session has a generation, so that events and release requests
 //! belonging to an older session cannot affect a newer one.
@@ -27,7 +27,7 @@ use futures::task::AtomicWaker;
 use input_event::{Event, PointerEvent, ScrollPhase};
 use tokio::sync::mpsc::{Receiver, Sender};
 
-use crate::{CaptureEvent, Position};
+use crate::{CaptureEvent, CrossedAt, Position};
 
 /// how long a capture survives without the consumer renewing the lease
 pub(crate) const LEASE_TTL_MS: u64 = 500;
@@ -57,45 +57,60 @@ pub(crate) enum Failure {
 
 pub(crate) struct Queued {
     generation: u64,
-    pos: Position,
+    slot: Slot,
     event: CaptureEvent,
     /// only if somebody wants to know, see [`Gate::measure`]
     captured_at: Option<Instant>,
 }
 
-pub(crate) const POSITIONS: [Position; 4] = [
-    Position::Left,
-    Position::Right,
-    Position::Top,
-    Position::Bottom,
-];
+/// Number of a capture. Each of them is opened, captured and reported on its own, so
+/// that one whose peer does not respond never affects the others.
+pub(crate) type Slot = u8;
 
-/// flag of a position in a set of positions
-fn bit(pos: Position) -> u8 {
-    1 << encode(0, pos)
+/// there cannot be more captures than this
+pub(crate) const SLOTS: Slot = 64;
+
+const SLOT_BITS: u32 = SLOTS.trailing_zeros();
+
+/// flag of a slot in a set of slots
+fn bit(slot: Slot) -> u64 {
+    1 << (slot % SLOTS)
 }
 
-fn encode(generation: u64, pos: Position) -> u64 {
-    let pos = match pos {
+fn encode(generation: u64, slot: Slot) -> u64 {
+    generation << SLOT_BITS | u64::from(slot % SLOTS)
+}
+
+fn decode(session: u64) -> Option<(u64, Slot)> {
+    let slot = (session % u64::from(SLOTS)) as Slot;
+    (session != 0).then_some((session >> SLOT_BITS, slot))
+}
+
+/// A crossing as a single number, so that it is never seen half changed.
+fn pack(CrossedAt { pos, x, y }: CrossedAt) -> u64 {
+    let bits = |value: i32| u64::from(value as u32 & 0x7fff_ffff);
+    let side = match pos {
         Position::Left => 0,
         Position::Right => 1,
         Position::Top => 2,
         Position::Bottom => 3,
     };
-    generation << 2 | pos
+    side << 62 | bits(x) << 31 | bits(y)
 }
 
-fn decode(session: u64) -> Option<(u64, Position)> {
-    if session == 0 {
-        return None;
+fn unpack(crossing: u64) -> CrossedAt {
+    // the sign is the highest of 31 bits
+    let value = |bits: u64| (bits as u32) << 1;
+    CrossedAt {
+        pos: match crossing >> 62 {
+            0 => Position::Left,
+            1 => Position::Right,
+            2 => Position::Top,
+            _ => Position::Bottom,
+        },
+        x: value(crossing >> 31) as i32 >> 1,
+        y: value(crossing) as i32 >> 1,
     }
-    let pos = match session & 3 {
-        0 => Position::Left,
-        1 => Position::Right,
-        2 => Position::Top,
-        _ => Position::Bottom,
-    };
-    Some((session >> 2, pos))
 }
 
 pub(crate) struct Gate {
@@ -112,11 +127,12 @@ pub(crate) struct Gate {
     delivered: AtomicU64,
     failure: AtomicU8,
     failure_reported: AtomicBool,
-    positions: AtomicU8,
-    /// positions which may be captured
-    open: AtomicU8,
-    /// closed positions crossed since the consumer last asked
-    crossed: AtomicU8,
+    /// slots which may be captured
+    open: AtomicU64,
+    /// closed slots crossed since the consumer last asked
+    crossed: AtomicU64,
+    /// where the last crossing was, see [`pack`]
+    crossed_at: AtomicU64,
     release_bind: [AtomicU64; KEY_WORDS],
     /// whether to remember when events were captured
     measure: AtomicBool,
@@ -135,9 +151,9 @@ impl Gate {
             delivered: Default::default(),
             failure: Default::default(),
             failure_reported: Default::default(),
-            positions: Default::default(),
             open: Default::default(),
             crossed: Default::default(),
+            crossed_at: Default::default(),
             release_bind: Default::default(),
             measure: Default::default(),
             waker: Default::default(),
@@ -163,15 +179,15 @@ impl Gate {
     }
 
     /// Start a capture session. Refused without a valid lease, so that a hung
-    /// consumer cannot capture local input in the first place, and at a closed
-    /// position.
+    /// consumer cannot capture local input in the first place, and for a closed
+    /// slot.
     ///
     /// Must only be called from the interception thread.
-    pub(crate) fn grab(&self, pos: Position, now: u64) -> Option<u64> {
+    pub(crate) fn grab(&self, slot: Slot, now: u64) -> Option<u64> {
         if !self.lease_valid(now)
             || self.failure.load(SeqCst) != 0
             || self.session.load(SeqCst) != 0
-            || !self.is_open(pos)
+            || !self.is_open(slot)
         {
             return None;
         }
@@ -179,15 +195,15 @@ impl Gate {
         // hide before publishing the session: whoever releases it shows the
         // cursor again, which must happen after this
         self.cursor.hide();
-        self.publish(generation, pos)
+        self.publish(generation, slot)
     }
 
     /// `close` clears the flag before it looks for a session, this stores the
     /// session before it looks at the flag. So at least one of the two notices
-    /// if a position is closed while it is being grabbed.
-    fn publish(&self, generation: u64, pos: Position) -> Option<u64> {
-        self.session.store(encode(generation, pos), SeqCst);
-        if self.is_open(pos) {
+    /// if a slot is closed while it is being grabbed.
+    fn publish(&self, generation: u64, slot: Slot) -> Option<u64> {
+        self.session.store(encode(generation, slot), SeqCst);
+        if self.is_open(slot) {
             Some(generation)
         } else {
             self.release();
@@ -195,7 +211,7 @@ impl Gate {
         }
     }
 
-    pub(crate) fn session(&self) -> Option<(u64, Position)> {
+    pub(crate) fn session(&self) -> Option<(u64, Slot)> {
         decode(self.session.load(SeqCst))
     }
 
@@ -245,47 +261,45 @@ impl Gate {
         self.waker.wake();
     }
 
-    pub(crate) fn is_open(&self, pos: Position) -> bool {
-        self.open.load(SeqCst) & bit(pos) != 0
+    pub(crate) fn is_open(&self, slot: Slot) -> bool {
+        self.open.load(SeqCst) & bit(slot) != 0
     }
 
-    pub(crate) fn set_open(&self, pos: Position, open: bool) {
+    pub(crate) fn set_open(&self, slot: Slot, open: bool) {
         if open {
-            self.open.fetch_or(bit(pos), SeqCst);
+            self.open.fetch_or(bit(slot), SeqCst);
         } else {
-            self.open.fetch_and(!bit(pos), SeqCst);
+            self.open.fetch_and(!bit(slot), SeqCst);
             // even if the consumer has not heard of this session yet
-            if matches!(self.session(), Some((_, p)) if p == pos) {
+            if matches!(self.session(), Some((_, s)) if s == slot) {
                 self.release();
             }
         }
     }
 
-    /// Tell the consumer that a closed position was crossed. Repeated crossings
+    /// Tell the consumer that the edge of a closed slot was crossed. Repeated crossings
     /// are merged until it takes notice.
-    pub(crate) fn report_crossing(&self, pos: Position) {
-        self.crossed.fetch_or(bit(pos), SeqCst);
+    pub(crate) fn report_crossing(&self, slot: Slot) {
+        self.crossed.fetch_or(bit(slot), SeqCst);
         self.waker.wake();
     }
 
-    fn take_crossing(&self) -> Option<Position> {
+    fn take_crossing(&self) -> Option<Slot> {
         let crossed = self.crossed.load(SeqCst);
-        let pos = POSITIONS.into_iter().find(|&p| crossed & bit(p) != 0)?;
-        self.crossed.fetch_and(!bit(pos), SeqCst);
-        Some(pos)
+        let slot = (0..SLOTS).find(|&slot| crossed & bit(slot) != 0)?;
+        self.crossed.fetch_and(!bit(slot), SeqCst);
+        Some(slot)
     }
 
-    pub(crate) fn add_position(&self, pos: Position) {
-        self.positions.fetch_or(bit(pos), SeqCst);
+    /// Remember where the cursor crosses an edge, before it is grabbed or reported.
+    /// While something is captured, nothing else can be crossed.
+    pub(crate) fn set_crossed_at(&self, crossing: CrossedAt) {
+        self.crossed_at.store(pack(crossing), SeqCst);
     }
 
-    pub(crate) fn remove_position(&self, pos: Position) {
-        self.positions.fetch_and(!bit(pos), SeqCst);
-        self.set_open(pos, false);
-    }
-
-    pub(crate) fn has_position(&self, pos: Position) -> bool {
-        self.positions.load(SeqCst) & bit(pos) != 0
+    /// where the last crossing was
+    pub(crate) fn crossed_at(&self) -> CrossedAt {
+        unpack(self.crossed_at.load(SeqCst))
     }
 
     pub(crate) fn set_release_bind(&self, codes: impl IntoIterator<Item = u32>) {
@@ -306,11 +320,11 @@ impl Gate {
         &self,
         cx: &mut Context<'_>,
         consumer: &mut Consumer,
-    ) -> Poll<Option<Result<(Position, CaptureEvent), Failure>>> {
+    ) -> Poll<Option<Result<(Slot, CaptureEvent), Failure>>> {
         // register first, so that nothing happening below is missed
         self.waker.register(cx.waker());
-        if let Some((_, pos)) = decode(self.released.swap(0, SeqCst)) {
-            return Poll::Ready(Some(Ok((pos, CaptureEvent::Released))));
+        if let Some((_, slot)) = decode(self.released.swap(0, SeqCst)) {
+            return Poll::Ready(Some(Ok((slot, CaptureEvent::Released))));
         }
         let failure = match self.failure.load(SeqCst) {
             0 => None,
@@ -323,8 +337,8 @@ impl Gate {
                 true => Poll::Pending,
             };
         }
-        if let Some(pos) = self.take_crossing() {
-            return Poll::Ready(Some(Ok((pos, CaptureEvent::Crossed))));
+        if let Some(slot) = self.take_crossing() {
+            return Poll::Ready(Some(Ok((slot, CaptureEvent::Crossed))));
         }
         loop {
             match consumer.poll_recv(cx) {
@@ -333,7 +347,7 @@ impl Gate {
                     consumer.coalesce(&mut q);
                     self.delivered.fetch_max(q.generation, SeqCst);
                     consumer.captured_at = q.captured_at;
-                    return Poll::Ready(Some(Ok((q.pos, q.event))));
+                    return Poll::Ready(Some(Ok((q.slot, q.event))));
                 }
                 Poll::Ready(None) => return Poll::Ready(None),
                 Poll::Pending => return Poll::Pending,
@@ -422,14 +436,14 @@ impl Producer {
         &mut self,
         gate: &Gate,
         generation: u64,
-        pos: Position,
+        slot: Slot,
         mut event: CaptureEvent,
     ) {
         let pending = self.motion.take().filter(|m| m.0 == generation);
         let captured_at = gate.measure.load(SeqCst).then(Instant::now);
         let queue = |event| Queued {
             generation,
-            pos,
+            slot,
             event,
             captured_at,
         };
@@ -660,6 +674,9 @@ mod tests {
     };
     use tokio::sync::mpsc;
 
+    const LEFT: Slot = 0;
+    const TOP: Slot = SLOTS - 1;
+
     #[derive(Clone, Default)]
     struct FakeCursor(Arc<AtomicI64>);
 
@@ -688,7 +705,7 @@ mod tests {
         }
     }
 
-    type Item = Poll<Option<Result<(Position, CaptureEvent), Failure>>>;
+    type Item = Poll<Option<Result<(Slot, CaptureEvent), Failure>>>;
 
     struct Fixture {
         gate: Gate,
@@ -702,7 +719,7 @@ mod tests {
         fn new(capacity: usize) -> Self {
             let cursor = FakeCursor::default();
             let gate = Gate::new(Box::new(cursor.clone()));
-            gate.set_open(Position::Left, true);
+            gate.set_open(LEFT, true);
             let (tx, rx) = mpsc::channel(capacity);
             Self {
                 gate,
@@ -720,19 +737,18 @@ mod tests {
         }
 
         fn grab(&mut self, now: u64) -> u64 {
-            let generation = self.gate.grab(Position::Left, now).expect("grab");
+            let generation = self.gate.grab(LEFT, now).expect("grab");
             self.send(generation, CaptureEvent::Begin);
             generation
         }
 
         fn send(&mut self, generation: u64, event: CaptureEvent) {
-            self.producer
-                .send(&self.gate, generation, Position::Left, event);
+            self.producer.send(&self.gate, generation, LEFT, event);
         }
     }
 
     fn ready(event: CaptureEvent) -> Item {
-        Poll::Ready(Some(Ok((Position::Left, event))))
+        Poll::Ready(Some(Ok((LEFT, event))))
     }
 
     fn key(key: u32, state: u8) -> CaptureEvent {
@@ -750,7 +766,7 @@ mod tests {
     #[test]
     fn nothing_is_captured_before_the_first_renewal() {
         let f = Fixture::new(8);
-        assert_eq!(f.gate.grab(Position::Left, 0), None);
+        assert_eq!(f.gate.grab(LEFT, 0), None);
         assert_eq!(f.cursor.hidden(), 0);
     }
 
@@ -783,7 +799,7 @@ mod tests {
         assert!(released - 1_000 <= LEASE_TTL_MS + WATCHDOG_INTERVAL_MS);
         assert_eq!(f.cursor.hidden(), 0);
         // and nothing gets captured again
-        assert_eq!(f.gate.grab(Position::Left, released + 10), None);
+        assert_eq!(f.gate.grab(LEFT, released + 10), None);
     }
 
     #[test]
@@ -1160,11 +1176,11 @@ mod tests {
     fn closed_position_reports_crossings_without_capturing() {
         let mut f = Fixture::new(8);
         f.gate.renew(0);
-        f.gate.set_open(Position::Left, false);
+        f.gate.set_open(LEFT, false);
         assert_eq!(f.poll(), Poll::Pending);
         for now in 1..100 {
-            assert_eq!(f.gate.grab(Position::Left, now), None);
-            f.gate.report_crossing(Position::Left);
+            assert_eq!(f.gate.grab(LEFT, now), None);
+            f.gate.report_crossing(LEFT);
         }
         assert_eq!(f.cursor.hidden(), 0);
         assert!(f.woken.0.load(SeqCst));
@@ -1172,7 +1188,7 @@ mod tests {
         assert_eq!(f.poll(), ready(CaptureEvent::Crossed));
         assert_eq!(f.poll(), Poll::Pending);
         // and usable again once opened
-        f.gate.set_open(Position::Left, true);
+        f.gate.set_open(LEFT, true);
         f.grab(100);
         assert_eq!(f.poll(), ready(CaptureEvent::Begin));
     }
@@ -1182,7 +1198,7 @@ mod tests {
         let mut f = Fixture::new(8);
         f.gate.renew(0);
         f.grab(1);
-        f.gate.set_open(Position::Left, false);
+        f.gate.set_open(LEFT, false);
         assert_eq!(f.gate.session(), None);
         assert_eq!(f.cursor.hidden(), 0);
         // its `Begin` never arrives
@@ -1196,8 +1212,8 @@ mod tests {
         // the grab has passed all checks and hidden the cursor ...
         f.gate.cursor.hide();
         // ... when the consumer closes the position and finds no session
-        f.gate.set_open(Position::Left, false);
-        assert_eq!(f.gate.publish(1, Position::Left), None);
+        f.gate.set_open(LEFT, false);
+        assert_eq!(f.gate.publish(1, LEFT), None);
         assert_eq!(f.gate.session(), None);
         assert_eq!(f.cursor.hidden(), 0);
     }
@@ -1208,10 +1224,10 @@ mod tests {
         let gate = Arc::new(Gate::new(Box::new(cursor.clone())));
         gate.renew(0);
         for _ in 0..500 {
-            gate.set_open(Position::Left, true);
+            gate.set_open(LEFT, true);
             std::thread::scope(|s| {
-                s.spawn(|| gate.grab(Position::Left, 1));
-                s.spawn(|| gate.set_open(Position::Left, false));
+                s.spawn(|| gate.grab(LEFT, 1));
+                s.spawn(|| gate.set_open(LEFT, false));
             });
             assert_eq!(gate.session(), None);
             assert_eq!(cursor.hidden(), 0);
@@ -1219,17 +1235,40 @@ mod tests {
     }
 
     #[test]
-    fn removing_the_captured_position_releases() {
+    fn slots_do_not_affect_each_other() {
         let mut f = Fixture::new(8);
-        f.gate.add_position(Position::Left);
-        f.gate.add_position(Position::Top);
         f.gate.renew(0);
+        // the peer behind this one does not respond
+        f.gate.set_open(TOP, false);
+        assert_eq!(f.gate.grab(TOP, 1), None);
+        f.gate.report_crossing(TOP);
         f.grab(1);
-        f.gate.remove_position(Position::Top);
+        assert_eq!(
+            f.poll(),
+            Poll::Ready(Some(Ok((TOP, CaptureEvent::Crossed))))
+        );
+        assert_eq!(f.poll(), ready(CaptureEvent::Begin));
+        f.gate.set_open(TOP, false);
         assert!(f.gate.session().is_some());
-        f.gate.remove_position(Position::Left);
+        f.gate.set_open(LEFT, false);
         assert_eq!(f.gate.session(), None);
-        assert!(!f.gate.has_position(Position::Left));
+    }
+
+    #[test]
+    fn crossings_keep_their_place() {
+        let gate = Gate::new(Box::new(FakeCursor::default()));
+        for pos in [
+            Position::Left,
+            Position::Right,
+            Position::Top,
+            Position::Bottom,
+        ] {
+            for (x, y) in [(0, 0), (-1, 1), (1512, -982), (-200_000, 200_000)] {
+                let crossing = CrossedAt { pos, x, y };
+                gate.set_crossed_at(crossing);
+                assert_eq!(gate.crossed_at(), crossing);
+            }
+        }
     }
 
     #[test]
@@ -1239,7 +1278,7 @@ mod tests {
         f.grab(1);
         f.gate.fail(Failure::TapDisabled);
         assert_eq!(f.cursor.hidden(), 0);
-        assert_eq!(f.gate.grab(Position::Left, 2), None);
+        assert_eq!(f.gate.grab(LEFT, 2), None);
         assert_eq!(f.poll(), ready(CaptureEvent::Released));
         assert_eq!(f.poll(), Poll::Ready(Some(Err(Failure::TapDisabled))));
         assert_eq!(f.poll(), Poll::Pending);

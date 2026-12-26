@@ -143,6 +143,34 @@ impl MacOSEmulation {
     }
 }
 
+impl MacOSEmulation {
+    fn post_motion(&self, to: Point, delta: (i64, i64)) {
+        // If any button is held, emit a drag event for it;
+        // otherwise emit a normal mouse-moved event.
+        let event_type = self
+            .pressed_buttons
+            .iter()
+            .next()
+            .map(|&btn| drag_event_type(btn))
+            .unwrap_or(CGEventType::MouseMoved);
+        let event = match CGEvent::new_mouse_event(
+            self.event_source.clone(),
+            event_type,
+            CGPoint::new(to.x, to.y),
+            CGMouseButton::Left,
+        ) {
+            Ok(e) => e,
+            Err(_) => {
+                log::warn!("mouse event creation failed!");
+                return;
+            }
+        };
+        event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, delta.0);
+        event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_Y, delta.1);
+        event.post(CGEventTapLocation::HID);
+    }
+}
+
 #[derive(Clone)]
 struct MacKeyboard {
     event_source: CGEventSource,
@@ -418,35 +446,7 @@ impl Emulation for MacOSEmulation {
                             return Ok(());
                         };
 
-                        // If any button is held, emit a drag event for it;
-                        // otherwise emit a normal mouse-moved event.
-                        let event_type = self
-                            .pressed_buttons
-                            .iter()
-                            .next()
-                            .map(|&btn| drag_event_type(btn))
-                            .unwrap_or(CGEventType::MouseMoved);
-                        let event = match CGEvent::new_mouse_event(
-                            self.event_source.clone(),
-                            event_type,
-                            CGPoint::new(moved.to.x, moved.to.y),
-                            CGMouseButton::Left,
-                        ) {
-                            Ok(e) => e,
-                            Err(_) => {
-                                log::warn!("mouse event creation failed!");
-                                return Ok(());
-                            }
-                        };
-                        event.set_integer_value_field(
-                            EventField::MOUSE_EVENT_DELTA_X,
-                            moved.delta.0,
-                        );
-                        event.set_integer_value_field(
-                            EventField::MOUSE_EVENT_DELTA_Y,
-                            moved.delta.1,
-                        );
-                        event.post(CGEventTapLocation::HID);
+                        self.post_motion(moved.to, moved.delta);
                     }
                     PointerEvent::Button {
                         time: _,
@@ -698,6 +698,17 @@ impl Emulation for MacOSEmulation {
 
     fn resync(&mut self) {
         self.cursor.resync();
+    }
+
+    fn place(&mut self, x: i32, y: i32) {
+        let point = Point {
+            x: x.into(),
+            y: y.into(),
+        };
+        let screen = MacScreen(&self.event_source);
+        if let Some(to) = self.cursor.place(point, Instant::now(), &screen) {
+            self.post_motion(to, (0, 0));
+        }
     }
 }
 

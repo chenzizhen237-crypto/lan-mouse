@@ -170,6 +170,30 @@ impl Outgoing {
     }
 }
 
+/// what the user pushes against
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Crossed {
+    /// all captures at this position, if the backend does not tell them apart
+    Side(Position),
+    /// only this one, with a peer of its own
+    Capture(CaptureHandle),
+}
+
+impl From<Position> for Crossed {
+    fn from(pos: Position) -> Self {
+        Self::Side(pos)
+    }
+}
+
+impl Crossed {
+    fn includes(&self, entry: &Entry) -> bool {
+        match *self {
+            Self::Side(pos) => entry.pos == pos,
+            Self::Capture(handle) => entry.handle == handle,
+        }
+    }
+}
+
 struct Entry {
     handle: CaptureHandle,
     pos: Position,
@@ -185,7 +209,7 @@ pub(crate) struct Edges {
     last_check: Option<Instant>,
     /// when we continued after being stopped
     resumed: Option<Instant>,
-    last_notified: HashMap<Position, Instant>,
+    last_notified: HashMap<Crossed, Instant>,
 }
 
 impl Edges {
@@ -199,6 +223,7 @@ impl Edges {
 
     pub(crate) fn remove(&mut self, handle: CaptureHandle) {
         self.entries.retain(|e| e.handle != handle);
+        self.last_notified.remove(&Crossed::Capture(handle));
     }
 
     pub(crate) fn positions(&self) -> Vec<(CaptureHandle, Position)> {
@@ -239,11 +264,12 @@ impl Edges {
         outgoing.is_some_and(|o| o.open)
     }
 
-    /// Whether input may be captured at this position.
-    pub(crate) fn open_at(&self, pos: Position) -> bool {
+    /// Whether input may be captured there.
+    pub(crate) fn open_at(&self, crossed: impl Into<Crossed>) -> bool {
+        let crossed = crossed.into();
         self.entries
             .iter()
-            .any(|e| e.pos == pos && e.outgoing.as_ref().is_some_and(|o| o.open))
+            .any(|e| crossed.includes(e) && e.outgoing.as_ref().is_some_and(|o| o.open))
     }
 
     /// Has to be called before the peers are checked, every
@@ -291,21 +317,22 @@ impl Edges {
     /// failed to reach.
     pub(crate) fn crossed_closed(
         &mut self,
-        pos: Position,
+        crossed: impl Into<Crossed>,
         now: Instant,
     ) -> (Vec<CaptureHandle>, Vec<CaptureHandle>) {
+        let crossed = crossed.into();
         let (unreachable, incoming): (Vec<_>, Vec<_>) = self
             .entries
             .iter()
-            .filter(|e| e.pos == pos)
+            .filter(|e| crossed.includes(e))
             .partition(|e| e.outgoing.is_some());
         let handles = |entries: Vec<&Entry>| entries.iter().map(|e| e.handle).collect::<Vec<_>>();
         let (unreachable, mut incoming) = (handles(unreachable), handles(incoming));
-        let notified = self.last_notified.get(&pos);
+        let notified = self.last_notified.get(&crossed);
         if notified.is_some_and(|&last| now.saturating_duration_since(last) < NOTIFY_INTERVAL) {
             incoming.clear();
         } else {
-            self.last_notified.insert(pos, now);
+            self.last_notified.insert(crossed, now);
         }
         for &handle in &unreachable {
             self.want(handle);

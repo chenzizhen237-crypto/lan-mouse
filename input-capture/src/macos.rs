@@ -1,9 +1,10 @@
 use super::{
-    Capture, CaptureError, CaptureEvent, Position,
+    Barrier, Capture, CaptureError, CaptureEvent, CaptureHandle, CrossedAt, Display, Edge,
+    Position,
     error::MacosCaptureCreationError,
     gate::{
-        Consumer, Cursor, Failure, Gate, Gesture, Held, POSITIONS, Producer, QUEUE_CAPACITY, Route,
-        WATCHDOG_INTERVAL_MS,
+        Consumer, Cursor, Failure, Gate, Gesture, Held, Producer, QUEUE_CAPACITY, Route, SLOTS,
+        Slot, WATCHDOG_INTERVAL_MS,
     },
     tap_health::{Health, Probe, Verdict},
 };
@@ -34,6 +35,7 @@ use keycode::{KeyMap, KeyMapping};
 use libc::c_void;
 use std::{
     cell::RefCell,
+    collections::HashMap,
     ffi::{CString, c_char},
     pin::Pin,
     sync::{
@@ -89,7 +91,7 @@ impl Cursor for MacCursor {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Bounds {
     xmin: f64,
     xmax: f64,
@@ -97,12 +99,137 @@ struct Bounds {
     ymax: f64,
 }
 
+impl Bounds {
+    /// around all displays
+    fn around(displays: &[Display]) -> Option<Self> {
+        let min = |edge: fn(&Display) -> i32| displays.iter().map(edge).min().map(f64::from);
+        let max = |edge: fn(&Display) -> i32| displays.iter().map(edge).max().map(f64::from);
+        Some(Self {
+            xmin: min(|d| d.x)?,
+            xmax: max(|d| d.x + d.width)?,
+            ymin: min(|d| d.y)?,
+            ymax: max(|d| d.y + d.height)?,
+        })
+    }
+
+    fn side(&self, pos: Position) -> f64 {
+        match pos {
+            Position::Left => self.xmin,
+            Position::Right => self.xmax,
+            Position::Top => self.ymin,
+            Position::Bottom => self.ymax,
+        }
+    }
+}
+
+/// see [`crate::displays`]
+pub(crate) fn displays() -> Option<Vec<Display>> {
+    let ids = CGDisplay::active_displays()
+        .inspect_err(|e| log::warn!("error getting active displays: {e}"))
+        .ok()?;
+    let displays = ids.into_iter().map(|id| {
+        let bounds = CGDisplay::new(id).bounds();
+        Display {
+            x: bounds.origin.x.round() as i32,
+            y: bounds.origin.y.round() as i32,
+            width: bounds.size.width.round() as i32,
+            height: bounds.size.height.round() as i32,
+        }
+    });
+    // empty for displays which do not exist anymore
+    let displays = displays.filter(|d| d.width > 0 && d.height > 0);
+    Some(displays.collect())
+}
+
+/// motion of the cursor, and where it is
+#[derive(Clone, Copy, Debug)]
+struct Motion {
+    x: f64,
+    y: f64,
+    dx: f64,
+    dy: f64,
+}
+
+impl Motion {
+    /// Whether it goes beyond an edge. The cursor can rest exactly on the left / top
+    /// edge, so the motion must also point towards it. Otherwise moving along the
+    /// edge would count as crossing it.
+    fn crosses(&self, pos: Position, at: f64) -> bool {
+        let Self { x, y, dx, dy } = *self;
+        match pos {
+            Position::Left => dx < 0. && x + dx <= at,
+            Position::Right => dx > 0. && x + dx >= at,
+            Position::Top => dy < 0. && y + dy <= at,
+            Position::Bottom => dy > 0. && y + dy >= at,
+        }
+    }
+
+    fn crosses_barrier(&self, barrier: &Barrier) -> bool {
+        let at = f64::from(barrier.at);
+        let (across, along) = match barrier.pos {
+            Position::Left | Position::Right => (self.x, self.y),
+            Position::Top | Position::Bottom => (self.y, self.x),
+        };
+        // there may be another display on the other side
+        let inside = match barrier.pos {
+            Position::Left | Position::Top => across >= at - 1.,
+            Position::Right | Position::Bottom => across <= at + 1.,
+        };
+        inside
+            && self.crosses(barrier.pos, at)
+            && (f64::from(barrier.from)..f64::from(barrier.to)).contains(&along)
+    }
+}
+
+/// which capture begins, and where
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Crossing {
+    slot: Slot,
+    pos: Position,
+    /// where the edge is
+    at: f64,
+}
+
+/// What is crossed by this motion. What the user has put at a part of an edge comes
+/// before what is at the whole side. Beyond that, in a corner for instance, an open
+/// one is preferred.
+fn crossed(
+    edges: &[(Slot, Edge)],
+    bounds: &Bounds,
+    is_open: impl Fn(Slot) -> bool,
+    motion: Motion,
+) -> Option<Crossing> {
+    let barriers = edges.iter().flat_map(|(slot, edge)| {
+        let barriers = edge.barriers.iter();
+        let crossed = barriers.filter(|barrier| motion.crosses_barrier(barrier));
+        crossed.map(move |barrier| {
+            let rank = if edge.first { 0 } else { 2 };
+            (rank, *slot, barrier.pos, f64::from(barrier.at))
+        })
+    });
+    let sides = edges.iter().filter_map(|(slot, edge)| {
+        let (pos, rank) = (edge.whole?, if edge.first { 0 } else { 4 });
+        let at = bounds.side(pos);
+        motion.crosses(pos, at).then_some((rank, *slot, pos, at))
+    });
+    let (_, slot, pos, at) = barriers
+        .chain(sides)
+        .min_by_key(|&(rank, slot, ..)| rank + u8::from(!is_open(slot)))?;
+    Some(Crossing { slot, pos, at })
+}
+
+type EdgesReceiver = std::sync::mpsc::Receiver<Vec<(Slot, Edge)>>;
+
 /// state owned by the event tap thread
 struct InputCaptureState {
     /// position where the cursor was captured
     enter_position: Option<CGPoint>,
     /// bounds of the input capture area
     bounds: Bounds,
+    /// where each capture begins
+    edges: Vec<(Slot, Edge)>,
+    /// Changes of that. A channel, because this thread must not wait for a lock.
+    edges_rx: EdgesReceiver,
     /// current state of modifier keys
     modifier_state: XMods,
     /// who saw which key go down
@@ -133,7 +260,7 @@ fn resume_gesture(interrupted: Option<(u64, Gesture)>, now: u64) -> Gesture {
 }
 
 impl InputCaptureState {
-    fn new(producer: Producer) -> Result<Self, MacosCaptureCreationError> {
+    fn new(producer: Producer, edges_rx: EdgesReceiver) -> Result<Self, MacosCaptureCreationError> {
         let interrupted = INTERRUPTED
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -141,6 +268,8 @@ impl InputCaptureState {
         let mut res = Self {
             enter_position: None,
             bounds: Bounds::default(),
+            edges: vec![],
+            edges_rx,
             modifier_state: Default::default(),
             held: Default::default(),
             gesture: resume_gesture(interrupted, now_ms()),
@@ -150,69 +279,37 @@ impl InputCaptureState {
         Ok(res)
     }
 
-    /// the crossed position, preferably an open one if it is a corner
-    fn crossed(&self, gate: &Gate, event: &CGEvent) -> Option<Position> {
-        let mut closed = None;
+    fn crossed(&self, gate: &Gate, event: &CGEvent) -> Option<Crossing> {
         let location = event.location();
-        let relative_x = event.get_double_value_field(EventField::MOUSE_EVENT_DELTA_X);
-        let relative_y = event.get_double_value_field(EventField::MOUSE_EVENT_DELTA_Y);
-
-        // The cursor can rest exactly on the left / top bound, so the motion
-        // must also point towards the barrier. Otherwise moving along the
-        // edge would count as crossing it.
-        for position in POSITIONS {
-            if !gate.has_position(position) {
-                continue;
-            }
-            if (position == Position::Left
-                && relative_x < 0.0
-                && (location.x + relative_x) <= self.bounds.xmin)
-                || (position == Position::Right
-                    && relative_x > 0.0
-                    && (location.x + relative_x) >= self.bounds.xmax)
-                || (position == Position::Top
-                    && relative_y < 0.0
-                    && (location.y + relative_y) <= self.bounds.ymin)
-                || (position == Position::Bottom
-                    && relative_y > 0.0
-                    && (location.y + relative_y) >= self.bounds.ymax)
-            {
-                if gate.is_open(position) {
-                    log::debug!("Crossed barrier into position: {position:?}");
-                    return Some(position);
-                }
-                closed.get_or_insert(position);
-            }
-        }
-        closed
+        let motion = Motion {
+            x: location.x,
+            y: location.y,
+            dx: event.get_double_value_field(EventField::MOUSE_EVENT_DELTA_X),
+            dy: event.get_double_value_field(EventField::MOUSE_EVENT_DELTA_Y),
+        };
+        crossed(&self.edges, &self.bounds, |slot| gate.is_open(slot), motion)
     }
 
     // Get the max bounds of all displays
     fn update_bounds(&mut self) -> Result<(), MacosCaptureCreationError> {
-        let active_ids =
-            CGDisplay::active_displays().map_err(MacosCaptureCreationError::ActiveDisplays)?;
-        active_ids.iter().for_each(|d| {
-            let bounds = CGDisplay::new(*d).bounds();
-            self.bounds.xmin = self.bounds.xmin.min(bounds.origin.x);
-            self.bounds.xmax = self.bounds.xmax.max(bounds.origin.x + bounds.size.width);
-            self.bounds.ymin = self.bounds.ymin.min(bounds.origin.y);
-            self.bounds.ymax = self.bounds.ymax.max(bounds.origin.y + bounds.size.height);
-        });
-
+        // not from the previous bounds, as displays may have been removed
+        if let Some(bounds) = Bounds::around(&displays().unwrap_or_default()) {
+            self.bounds = bounds;
+        }
         log::debug!("Updated displays bounds: {0:?}", self.bounds);
         Ok(())
     }
 
     /// remember where the cursor has to stay while captured
-    fn start_capture(&mut self, event: &CGEvent, position: Position) {
+    fn start_capture(&mut self, event: &CGEvent, Crossing { pos, at, .. }: Crossing) {
         let mut location = event.location();
         let edge_offset = 1.0;
         // move cursor location to display bounds
-        match position {
-            Position::Left => location.x = self.bounds.xmin + edge_offset,
-            Position::Right => location.x = self.bounds.xmax - edge_offset,
-            Position::Top => location.y = self.bounds.ymin + edge_offset,
-            Position::Bottom => location.y = self.bounds.ymax - edge_offset,
+        match pos {
+            Position::Left => location.x = at + edge_offset,
+            Position::Right => location.x = at - edge_offset,
+            Position::Top => location.y = at + edge_offset,
+            Position::Bottom => location.y = at - edge_offset,
         };
         self.enter_position = Some(location);
         self.reset_cursor();
@@ -525,19 +622,25 @@ fn handle_tap_event(
 
     // Did we cross a barrier?
     if session.is_none() && matches!(event_type, CGEventType::MouseMoved) {
-        if let Some(pos) = state.crossed(gate, cg_ev) {
-            if let Some(generation) = gate.grab(pos, now) {
-                state.start_capture(cg_ev, pos);
+        if let Some(crossing) = state.crossed(gate, cg_ev) {
+            let (slot, location) = (crossing.slot, cg_ev.location());
+            gate.set_crossed_at(CrossedAt {
+                pos: crossing.pos,
+                x: location.x.floor() as i32,
+                y: location.y.floor() as i32,
+            });
+            if let Some(generation) = gate.grab(slot, now) {
+                state.start_capture(cg_ev, crossing);
                 state
                     .producer
-                    .send(gate, generation, pos, CaptureEvent::Begin);
+                    .send(gate, generation, slot, CaptureEvent::Begin);
                 return match gate.session() {
                     Some(_) => swallow(cg_ev),
                     None => CallbackResult::Keep,
                 };
             }
-            if !gate.is_open(pos) {
-                gate.report_crossing(pos);
+            if !gate.is_open(slot) {
+                gate.report_crossing(slot);
             }
         }
     }
@@ -586,9 +689,9 @@ fn handle_tap_event(
         }
     }
 
-    if let Some((generation, pos)) = session.take() {
+    if let Some((generation, slot)) = session.take() {
         for event in events {
-            state.producer.send(gate, generation, pos, event);
+            state.producer.send(gate, generation, slot, event);
         }
         // Keep (hidden) cursor at the edge of the screen
         if matches!(
@@ -656,6 +759,9 @@ fn create_event_tap(
                 } else {
                     log::info!("display reconfigured: {:?}", state.bounds);
                 }
+            }
+            if let Some(edges) = state.edges_rx.try_iter().last() {
+                state.edges = edges;
             }
             handle_tap_event(&gate, &mut state, event_type, cg_ev)
         };
@@ -781,8 +887,64 @@ extern "C" fn display_reconfiguration_callback(_display: u32, flags: u32, user_i
 pub struct MacOSInputCapture {
     gate: Arc<Gate>,
     consumer: Consumer,
+    edges_tx: std::sync::mpsc::Sender<Vec<(Slot, Edge)>>,
+    slots: Slots,
+    /// the capture the last item belongs to
+    source: Option<CaptureHandle>,
     shutdown: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
+}
+
+/// Which slot of the gate belongs to which capture.
+#[derive(Default)]
+struct Slots {
+    used: Vec<(Slot, CaptureHandle)>,
+    next: Slot,
+}
+
+impl Slots {
+    /// Returns the slots which are not used anymore.
+    fn update(&mut self, handles: impl Iterator<Item = CaptureHandle>) -> Vec<Slot> {
+        let mut handles: Vec<_> = handles.collect();
+        handles.sort_unstable();
+        let (used, unused) = std::mem::take(&mut self.used)
+            .into_iter()
+            .partition(|(_, handle)| handles.contains(handle));
+        self.used = used;
+        for handle in handles {
+            if self.slot(handle).is_some() {
+                continue;
+            }
+            // Not one which has just become free, as the thread of the tap may still
+            // believe that it belongs to an edge which is gone.
+            let next = (0..SLOTS)
+                .map(|i| (self.next + i) % SLOTS)
+                .find(|&slot| self.handle(slot).is_none());
+            let Some(slot) = next else {
+                log::warn!("too many captures, ignoring {handle}");
+                break;
+            };
+            self.used.push((slot, handle));
+            self.next = (slot + 1) % SLOTS;
+        }
+        unused.into_iter().map(|(slot, _)| slot).collect()
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (Slot, CaptureHandle)> + '_ {
+        self.used.iter().copied()
+    }
+
+    fn slot(&self, handle: CaptureHandle) -> Option<Slot> {
+        self.iter()
+            .find(|&(_, h)| h == handle)
+            .map(|(slot, _)| slot)
+    }
+
+    fn handle(&self, slot: Slot) -> Option<CaptureHandle> {
+        self.iter()
+            .find(|&(s, _)| s == slot)
+            .map(|(_, handle)| handle)
+    }
 }
 
 impl MacOSInputCapture {
@@ -791,7 +953,8 @@ impl MacOSInputCapture {
 
         let gate = Arc::new(Gate::new(Box::new(MacCursor)));
         let (event_tx, event_rx) = mpsc::channel(QUEUE_CAPACITY);
-        let state = InputCaptureState::new(Producer::new(event_tx))?;
+        let (edges_tx, edges_rx) = std::sync::mpsc::channel();
+        let state = InputCaptureState::new(Producer::new(event_tx), edges_rx)?;
         let shutdown = Arc::new(AtomicBool::new(false));
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
 
@@ -808,6 +971,9 @@ impl MacOSInputCapture {
         let mut capture = Self {
             gate: gate.clone(),
             consumer: Consumer::new(event_rx),
+            edges_tx,
+            slots: Default::default(),
+            source: None,
             shutdown: shutdown.clone(),
             threads: vec![],
         };
@@ -883,14 +1049,13 @@ impl Drop for MacOSInputCapture {
 #[async_trait]
 impl Capture for MacOSInputCapture {
     async fn create(&mut self, pos: Position) -> Result<(), CaptureError> {
+        // see `set_edges`
         log::debug!("creating capture, {pos}");
-        self.gate.add_position(pos);
         Ok(())
     }
 
     async fn destroy(&mut self, pos: Position) -> Result<(), CaptureError> {
         log::debug!("destroying capture {pos}");
-        self.gate.remove_position(pos);
         Ok(())
     }
 
@@ -908,8 +1073,43 @@ impl Capture for MacOSInputCapture {
         self.gate.renew(now_ms());
     }
 
-    fn set_open(&mut self, pos: Position, open: bool) {
-        self.gate.set_open(pos, open);
+    fn set_edges(&mut self, edges: &HashMap<CaptureHandle, Edge>) {
+        for slot in self.slots.update(edges.keys().copied()) {
+            self.gate.set_open(slot, false);
+        }
+        let edge = |(slot, handle)| Some((slot, edges.get(&handle)?.clone()));
+        let edges = self.slots.iter().filter_map(edge).collect();
+        // fails if the thread has ended, then nothing is captured anyway
+        let _ = self.edges_tx.send(edges);
+    }
+
+    fn set_open(&mut self, id: CaptureHandle, open: bool) {
+        if let Some(slot) = self.slots.slot(id) {
+            self.gate.set_open(slot, open);
+        }
+    }
+
+    fn source(&self) -> Option<CaptureHandle> {
+        self.source
+    }
+
+    fn crossed_at(&self) -> Option<CrossedAt> {
+        Some(self.gate.crossed_at())
+    }
+
+    fn place_cursor(&mut self, x: i32, y: i32) {
+        // may have been captured again
+        if self.gate.session().is_some() {
+            return;
+        }
+        let point = CGPoint::new(x.into(), y.into());
+        if let Err(e) = CGDisplay::warp_mouse_cursor_position(point) {
+            log::warn!("failed to warp mouse cursor: {e}");
+        }
+        // otherwise the mouse would have no effect for a moment
+        if let Err(e) = CGDisplay::associate_mouse_and_mouse_cursor_position(true) {
+            log::warn!("failed to re-associate cursor: {e}");
+        }
     }
 
     fn set_release_bind(&mut self, keys: &[scancode::Linux]) {
@@ -930,13 +1130,24 @@ impl Stream for MacOSInputCapture {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
-        let item = ready!(this.gate.poll(cx, &mut this.consumer));
-        Poll::Ready(item.map(|r| {
-            r.map_err(|failure| match failure {
-                Failure::TapDisabled => CaptureError::EventTapDisabled,
-                Failure::PermissionRevoked => CaptureError::PermissionRevoked,
-            })
-        }))
+        loop {
+            let item = ready!(this.gate.poll(cx, &mut this.consumer));
+            return Poll::Ready(match item {
+                None => None,
+                Some(Err(Failure::TapDisabled)) => Some(Err(CaptureError::EventTapDisabled)),
+                Some(Err(Failure::PermissionRevoked)) => Some(Err(CaptureError::PermissionRevoked)),
+                Some(Ok((slot, event))) => {
+                    this.source = match this.slots.handle(slot) {
+                        // it was destroyed, but the consumer has to know about a release
+                        None if event == CaptureEvent::Released => Some(CaptureHandle::MAX),
+                        None => continue,
+                        source => source,
+                    };
+                    // `source` tells more
+                    Some(Ok((Position::Left, event)))
+                }
+            });
+        }
     }
 }
 
@@ -1053,12 +1264,15 @@ mod tests {
         let gate = Gate::new(Box::new(NoCursor));
         // a slow test must not release the capture
         gate.renew(now_ms() + 60_000);
-        gate.set_open(Position::Left, true);
+        gate.set_open(0, true);
         let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
         let mut consumer = Consumer::new(rx);
+        let (_edges_tx, edges_rx) = std::sync::mpsc::channel();
         let mut state = InputCaptureState {
             enter_position: None,
             bounds: Bounds::default(),
+            edges: vec![],
+            edges_rx,
             modifier_state: Default::default(),
             held: Default::default(),
             gesture: Default::default(),
@@ -1083,7 +1297,7 @@ mod tests {
         ] {
             match capture {
                 CAPTURED if gate.session().is_none() => {
-                    gate.grab(Position::Left, now_ms()).expect("grab");
+                    gate.grab(0, now_ms()).expect("grab");
                 }
                 LOCAL => {
                     gate.release();
@@ -1197,5 +1411,123 @@ mod tests {
         assert_eq!(state(LEFT, shift), None);
         assert_eq!(state(scancode::Linux::KeyCapsLock as u32, shift | 2), None);
         assert_eq!(state(scancode::Linux::KeyA as u32, 0), None);
+    }
+
+    fn motion(x: f64, y: f64, dx: f64, dy: f64) -> Motion {
+        Motion { x, y, dx, dy }
+    }
+
+    fn right(from: i32, to: i32) -> Edge {
+        Edge {
+            barriers: vec![Barrier {
+                pos: Position::Right,
+                at: 1500,
+                from,
+                to,
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn whole(pos: Position) -> Edge {
+        Edge {
+            whole: Some(pos),
+            ..Default::default()
+        }
+    }
+
+    const BOUNDS: Bounds = Bounds {
+        xmin: 0.,
+        xmax: 4000.,
+        ymin: -200.,
+        ymax: 1200.,
+    };
+
+    #[test]
+    fn only_the_stretch_of_a_device_is_crossed() {
+        let edges = [(1, right(0, 400)), (2, right(400, 700))];
+        let slot = |motion| crossed(&edges, &BOUNDS, |_| true, motion).map(|c| c.slot);
+        assert_eq!(slot(motion(1499.9, 0., 1., 0.)), Some(1));
+        assert_eq!(slot(motion(1499.9, 399.9, 1., 0.)), Some(1));
+        assert_eq!(slot(motion(1499.9, 400., 1., 0.)), Some(2));
+        // beside it
+        assert_eq!(slot(motion(1499.9, 700., 1., 0.)), None);
+        assert_eq!(slot(motion(1499.9, -0.1, 1., 0.)), None);
+        // along the edge, and away from it
+        assert_eq!(slot(motion(1499.9, 100., 0., 5.)), None);
+        assert_eq!(slot(motion(1499.9, 100., -1., 0.)), None);
+        // on another display, behind what is at this edge
+        assert_eq!(slot(motion(2500., 100., 5., 0.)), None);
+    }
+
+    #[test]
+    fn device_which_does_not_respond_does_not_block_others() {
+        let edges = [(1, right(0, 400)), (2, right(400, 700))];
+        let slot = |y| crossed(&edges, &BOUNDS, |slot| slot == 2, motion(1499., y, 9., 0.));
+        // only reported
+        assert_eq!(slot(100.).map(|c| c.slot), Some(1));
+        assert_eq!(slot(500.).map(|c| c.slot), Some(2));
+        // both at the same place
+        let edges = [(1, whole(Position::Right)), (2, whole(Position::Right))];
+        let at = motion(3999., 100., 1., 0.);
+        for open in [1, 2] {
+            let crossing = crossed(&edges, &BOUNDS, |slot| slot == open, at);
+            assert_eq!(crossing.map(|c| c.slot), Some(open));
+        }
+    }
+
+    #[test]
+    fn placed_devices_come_before_whole_sides() {
+        let mut edges = [(1, whole(Position::Right)), (2, right(0, 400))];
+        edges[1].1.barriers[0].at = 4000;
+        let slot = |edges: &[_], y| {
+            let crossing = crossed(edges, &BOUNDS, |slot| slot == 1, motion(3999., y, 1., 0.));
+            crossing.map(|c| c.slot)
+        };
+        assert_eq!(slot(&edges, 100.), Some(2));
+        assert_eq!(slot(&edges, 500.), Some(1));
+        // the way back to a device which controls this one comes first
+        edges.swap(0, 1);
+        let way_back = Edge {
+            first: true,
+            ..whole(Position::Right)
+        };
+        let edges = [&edges[..], &[(3, way_back)]].concat();
+        assert_eq!(slot(&edges, 100.), Some(3));
+    }
+
+    #[test]
+    fn bounds_shrink_when_a_display_is_removed() {
+        let laptop = Display {
+            x: 0,
+            y: 0,
+            width: 1500,
+            height: 1000,
+        };
+        let monitor = Display {
+            x: 1500,
+            y: -200,
+            width: 2500,
+            height: 1400,
+        };
+        assert_eq!(Bounds::around(&[laptop, monitor]), Some(BOUNDS));
+        let xmax = |displays: &[_]| Bounds::around(displays).map(|b| (b.xmin, b.xmax));
+        assert_eq!(xmax(&[laptop]), Some((0., 1500.)));
+        assert_eq!(xmax(&[monitor]), Some((1500., 4000.)));
+        assert_eq!(xmax(&[]), None);
+    }
+
+    #[test]
+    fn slots_are_not_reused_at_once() {
+        let mut slots = Slots::default();
+        assert!(slots.update([7, 5].into_iter()).is_empty());
+        assert_eq!((slots.slot(5), slots.slot(7)), (Some(0), Some(1)));
+        assert_eq!(slots.update([7, 9].into_iter()), [0]);
+        assert_eq!((slots.slot(7), slots.slot(9)), (Some(1), Some(2)));
+        assert_eq!((slots.handle(0), slots.handle(2)), (None, Some(9)));
+        // more than there is room for
+        slots.update(0..1000);
+        assert_eq!(slots.used.len(), usize::from(SLOTS));
+        assert_eq!(slots.slot(7), Some(1));
     }
 }

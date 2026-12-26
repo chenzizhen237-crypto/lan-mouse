@@ -8,7 +8,7 @@ use futures_core::Stream;
 use input_event::PointerEvent;
 use tokio::time::{self, Instant, Interval};
 
-use super::{Capture, CaptureError, CaptureEvent, Position};
+use super::{Capture, CaptureError, CaptureEvent, CrossedAt, Position};
 
 pub struct DummyInputCapture {
     start: Option<Instant>,
@@ -48,6 +48,14 @@ impl Capture for DummyInputCapture {
 
     async fn terminate(&mut self) -> Result<(), CaptureError> {
         Ok(())
+    }
+
+    fn crossed_at(&self) -> Option<CrossedAt> {
+        Some(CrossedAt {
+            pos: Position::Left,
+            x: 0,
+            y: 100,
+        })
     }
 }
 

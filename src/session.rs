@@ -26,7 +26,7 @@ use std::{
 };
 
 use input_event::{Event, KeyboardEvent, PointerEvent};
-use lan_mouse_proto::{Frame, Message, Position, ProtoEvent};
+use lan_mouse_proto::{Frame, Message, ProtoEvent};
 
 /// Send an event again if it was not acknowledged after this time. Most replies
 /// take 6ms and nearly all less than this.
@@ -117,7 +117,12 @@ pub(crate) enum Reply {
 
 impl Outbox {
     /// `clock` is the time to tell the peer, `now` the same time for ourselves.
-    pub(crate) fn enter(session: u32, pos: Position, now: Instant, clock: u32) -> (Self, Frame) {
+    pub(crate) fn enter(
+        session: u32,
+        enter: impl Into<ProtoEvent>,
+        now: Instant,
+        clock: u32,
+    ) -> (Self, Frame) {
         let mut outbox = Self {
             session,
             number: 0,
@@ -130,7 +135,7 @@ impl Outbox {
             left: false,
             abandoned: None,
         };
-        let frame = outbox.reliable(ProtoEvent::Enter(pos), now, clock);
+        let frame = outbox.reliable(enter.into(), now, clock);
         (outbox, frame)
     }
 
@@ -477,6 +482,7 @@ pub(crate) fn closed(session: u32, sequence: u32) -> Message {
 mod tests {
     use super::*;
     use input_event::{BTN_LEFT, Scroll, ScrollPhase, scancode};
+    use lan_mouse_proto::Position;
 
     const MS: Duration = Duration::from_millis(1);
     const ENTER: ProtoEvent = ProtoEvent::Enter(Position::Left);

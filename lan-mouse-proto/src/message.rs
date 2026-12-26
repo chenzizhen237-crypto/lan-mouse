@@ -69,7 +69,7 @@
 
 use std::{
     fmt::{self, Debug, Formatter},
-    ops::{BitAnd, Deref},
+    ops::{BitAnd, BitOr, Deref},
 };
 
 use super::{EventType, MAX_EVENT_SIZE, Position, ProtoEvent, ProtocolError, finite};
@@ -104,7 +104,7 @@ impl Capabilities {
     /// [`ProtoEvent::LeaveAt`]
     pub const LAYOUT: Self = Self(1 << 3);
     /// everything this version supports
-    pub const ALL: Self = Self(Self::SESSIONS.0 | Self::SCROLL.0);
+    pub const ALL: Self = Self(Self::SESSIONS.0 | Self::SCROLL.0 | Self::LAYOUT.0);
 
     pub fn contains(self, other: Self) -> bool {
         self & other == other
@@ -116,6 +116,14 @@ impl BitAnd for Capabilities {
 
     fn bitand(self, other: Self) -> Self {
         Self(self.0 & other.0)
+    }
+}
+
+impl BitOr for Capabilities {
+    type Output = Self;
+
+    fn bitor(self, other: Self) -> Self {
+        Self(self.0 | other.0)
     }
 }
 
@@ -621,7 +629,7 @@ mod tests {
             ),
             (
                 hello(Capabilities::ALL),
-                [&old_hello[..], b"LM", &[0, 6]].concat(),
+                [&old_hello[..], b"LM", &[0, 14]].concat(),
             ),
             (Message::Frame(frame(None)), header.clone()),
             (

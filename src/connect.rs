@@ -1,3 +1,4 @@
+use crate::arrangement;
 use crate::client::ClientManager;
 use crate::config::local_commit;
 use crate::crypto;
@@ -371,6 +372,10 @@ impl Shared {
                         log::debug!("hello reply to {addr} failed: {e}");
                     }
                 }
+                Ok(Message::Displays(displays)) => match arrangement::from_proto(&displays) {
+                    Some(displays) => self.client_manager.set_displays(handle, displays),
+                    None => log::debug!("ignoring invalid displays of client {handle}"),
+                },
                 Ok(message) => {
                     log::trace!("{addr} <==<==<== {message:?}");
                     self.recv_tx

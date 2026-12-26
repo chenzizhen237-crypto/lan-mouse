@@ -1,4 +1,5 @@
-use crate::capture::sleep_until;
+use crate::arrangement::{self, Side};
+use crate::capture::{from_proto_pos, sleep_until, to_proto_pos};
 use crate::config::local_commit;
 use crate::latency::{self, Arrivals, Stage};
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
@@ -6,9 +7,13 @@ use crate::pacer::{Pacer, Timing};
 use crate::peer_health::{PeerSilence, SilenceAction};
 use crate::session::{Delivery, Inbox, LATE, closed};
 use futures::StreamExt;
+use input_capture::CrossedAt;
 use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError, WindowIdentifier};
 use input_event::{Event, PointerEvent};
-use lan_mouse_proto::{Capabilities, Codes, Frame, Message, Position, ProtoEvent};
+use lan_mouse_ipc::layout::Rect;
+use lan_mouse_proto::{
+    Capabilities, Codes, DisplayBounds, Frame, List, Message, ProtoEvent, Stretch,
+};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::{
@@ -37,6 +42,13 @@ const HELLO_RETRIES: u8 = 5;
 /// lost: every version sends a ping every 500ms.
 const PING_GAP: Duration = Duration::from_millis(700);
 
+/// how often peers are told about our displays, in case it got lost
+const DISPLAYS_INTERVAL: Duration = Duration::from_secs(2);
+
+/// Whoever controls this device sends motion all the time while the cursor is pushed
+/// against an edge. After this much silence, it was somebody else.
+const IDLE: Duration = Duration::from_millis(500);
+
 /// emulation handling events received from a listener
 pub(crate) struct Emulation {
     task: JoinHandle<()>,
@@ -60,6 +72,20 @@ pub(crate) enum EmulationEvent {
         pos: lan_mouse_ipc::Position,
         /// certificate fingerprint of the connection
         fingerprint: String,
+    },
+    /// Where the cursor leads back to a peer which has entered. Until this is known,
+    /// and with older versions, it is the whole side.
+    WayBack {
+        addr: SocketAddr,
+        way_back: Vec<Side>,
+    },
+    /// A peer does not control this device anymore ...
+    Left {
+        addr: SocketAddr,
+    },
+    /// ... or it still does, without having entered again.
+    Controls {
+        addr: SocketAddr,
     },
     /// connection closed
     Disconnected {
@@ -88,7 +114,8 @@ pub(crate) enum EmulationEvent {
 
 enum EmulationRequest {
     Reenable,
-    Release(SocketAddr),
+    Release(SocketAddr, Option<CrossedAt>),
+    SetDisplays(Vec<Rect>),
     ChangePort(u16),
     Terminate,
 }
@@ -111,6 +138,8 @@ impl Emulation {
             connections: HashMap::new(),
             peers: HashMap::new(),
             deliveries: vec![],
+            displays: Default::default(),
+            displays_sent: None,
         };
         let task = spawn_local(emulation_task.run());
         Self {
@@ -120,9 +149,17 @@ impl Emulation {
         }
     }
 
-    pub(crate) fn send_leave_event(&self, addr: SocketAddr) {
+    /// The cursor has left our displays there.
+    pub(crate) fn send_leave_event(&self, addr: SocketAddr, at: Option<CrossedAt>) {
         self.request_tx
-            .send(EmulationRequest::Release(addr))
+            .send(EmulationRequest::Release(addr, at))
+            .expect("channel closed");
+    }
+
+    /// What peers are told about our displays, empty if they are not known.
+    pub(crate) fn set_displays(&self, displays: Vec<Rect>) {
+        self.request_tx
+            .send(EmulationRequest::SetDisplays(displays))
             .expect("channel closed");
     }
 
@@ -168,6 +205,15 @@ struct Connection {
     /// captures input in both cases, and would never notice that we ignore it.
     left: Option<Instant>,
     superseded: Superseded,
+    capabilities: Capabilities,
+    /// The peer has entered at a place, so it also wants to know where the cursor
+    /// leaves.
+    placed: bool,
+    /// The last [`Message::WayBack`]. It arrives before the session begins.
+    way_back: Option<(u32, List<Stretch>)>,
+    last_input: Option<Instant>,
+    /// Whether the last thing which was reported is that it controls this device.
+    controls: bool,
 }
 
 /// Has the peer connected again after this connection?
@@ -196,6 +242,11 @@ impl Connection {
             inbox: Default::default(),
             left: None,
             superseded: Superseded::No,
+            capabilities: Capabilities::NONE,
+            placed: false,
+            way_back: None,
+            last_input: None,
+            controls: false,
         }
     }
 
@@ -237,6 +288,8 @@ struct ListenTask {
     /// peers which were heard of recently
     peers: HashMap<SocketAddr, PeerSilence>,
     deliveries: Vec<Delivery>,
+    displays: List<DisplayBounds>,
+    displays_sent: Option<Instant>,
 }
 
 impl ListenTask {
@@ -254,7 +307,7 @@ impl ListenTask {
                     Some(ListenEvent::Closed { addr }) => {
                         let connection = self.connections.remove(&addr);
                         if connection.is_some_and(|mut c| c.inbox.close()) {
-                            self.emulation_proxy.remove(addr);
+                            self.left(addr);
                         }
                     }
                     Some(ListenEvent::Rejected { fingerprint }) => {
@@ -272,10 +325,10 @@ impl ListenTask {
                     // reenable emulation
                     EmulationRequest::Reenable => self.emulation_proxy.reenable(),
                     // notify the other end that we hit a barrier (should release capture)
-                    EmulationRequest::Release(addr) => {
-                        // the pointer has arrived, it must not go on from here
-                        self.emulation_proxy.flush(addr);
-                        self.listener.reply(addr, ProtoEvent::Leave(0)).await
+                    EmulationRequest::Release(addr, at) => self.release(addr, at, Instant::now()).await,
+                    EmulationRequest::SetDisplays(displays) => {
+                        self.displays = arrangement::to_proto(&displays);
+                        self.send_displays(Instant::now()).await;
                     }
                     EmulationRequest::ChangePort(port) => {
                         self.listener.request_port_change(port);
@@ -287,11 +340,16 @@ impl ListenTask {
                 _ = interval.tick() => {
                     latency::report();
                     let now = Instant::now();
-                    for (&addr, connection) in &mut self.connections {
-                        if connection.inbox.expire(now) {
-                            log::warn!("releasing keys: {addr} does not send input anymore!");
-                            self.emulation_proxy.remove(addr);
-                        }
+                    if self.displays_sent.is_none_or(|sent| now.saturating_duration_since(sent) >= DISPLAYS_INTERVAL) {
+                        self.send_displays(now).await;
+                    }
+                    let connections = self.connections.iter_mut();
+                    let expired: Vec<_> = connections
+                        .filter_map(|(&addr, c)| c.inbox.expire(now).then_some(addr))
+                        .collect();
+                    for addr in expired {
+                        log::warn!("releasing keys: {addr} does not send input anymore!");
+                        self.left(addr);
                     }
                     self.peers.retain(|&addr, peer| match peer.check(now) {
                         None => true,
@@ -315,14 +373,73 @@ impl ListenTask {
         self.emulation_proxy.terminate().await;
     }
 
+    /// The peer does not control this device anymore: release everything.
+    fn left(&mut self, addr: SocketAddr) {
+        self.emulation_proxy.remove(addr);
+        self.set_controls(addr, false);
+    }
+
+    /// Say whether the peer controls this device, if that is new.
+    fn set_controls(&mut self, addr: SocketAddr, controls: bool) {
+        let event = match controls {
+            true => EmulationEvent::Controls { addr },
+            false => EmulationEvent::Left { addr },
+        };
+        match self.connections.get_mut(&addr) {
+            Some(connection) if connection.controls == controls => return,
+            Some(connection) => connection.controls = controls,
+            // the connection is gone
+            None => {}
+        }
+        self.event_tx.send(event).expect("channel closed");
+    }
+
+    /// The cursor has left our displays, so the peer should release its capture.
+    async fn release(&mut self, addr: SocketAddr, at: Option<CrossedAt>, now: Instant) {
+        // the pointer has arrived, it must not go on from here
+        self.emulation_proxy.flush(addr);
+        let connection = self.connections.get(&addr);
+        let leave = match at.filter(|_| connection.is_some_and(|c| c.placed)) {
+            Some(CrossedAt { pos, x, y }) => {
+                let pos = to_proto_pos(pos);
+                ProtoEvent::LeaveAt { pos, x, y }
+            }
+            None => ProtoEvent::Leave(0),
+        };
+        self.listener.reply(addr, leave).await;
+        let idle = connection
+            .and_then(|c| c.last_input)
+            .is_none_or(|last| now.saturating_duration_since(last) >= IDLE);
+        if idle {
+            // Somebody else moves the cursor. The peer may not even know that it is
+            // still here, and must not be in the way of others.
+            self.set_controls(addr, false);
+        }
+    }
+
+    async fn send_displays(&mut self, now: Instant) {
+        self.displays_sent = Some(now);
+        for (&addr, connection) in &self.connections {
+            if connection.capabilities.contains(Capabilities::LAYOUT) {
+                self.listener
+                    .reply(addr, Message::Displays(self.displays))
+                    .await;
+            }
+        }
+    }
+
     async fn accept(&mut self, addr: SocketAddr, fingerprint: String) {
         // The peer has reconnected, so nothing it held before is held anymore.
+        let mut superseded = vec![];
         for (&old, connection) in &mut self.connections {
             if connection.fingerprint == fingerprint {
                 connection.inbox.close();
                 connection.superseded = Superseded::Silent;
-                self.emulation_proxy.remove(old);
+                superseded.push(old);
             }
+        }
+        for old in superseded {
+            self.left(old);
         }
         self.connections
             .insert(addr, Connection::new(fingerprint.clone()));
@@ -360,6 +477,7 @@ impl ListenTask {
                 session, sequence, ..
             } if late => self.listener.reply(addr, closed(session, sequence)).await,
             Message::Frame(frame) => {
+                connection.last_input = Some(now);
                 connection.arrivals.record(frame.sent, received);
                 let mut deliveries = std::mem::take(&mut self.deliveries);
                 let reply = connection.inbox.receive(frame, now, &mut deliveries);
@@ -392,8 +510,17 @@ impl ListenTask {
             // Peer's version handshake reply (or proactive Hello from an older
             // main build). We already sent our own Hello on Accept, so record
             // the peer's commit without echoing again.
-            Message::Hello { commit, .. } => {
+            Message::Hello {
+                commit,
+                capabilities,
+            } => {
                 connection.hello_retries = 0;
+                connection.capabilities = capabilities & Capabilities::ALL;
+                if connection.capabilities.contains(Capabilities::LAYOUT) {
+                    self.listener
+                        .reply(addr, Message::Displays(self.displays))
+                        .await;
+                }
                 self.event_tx
                     .send(EmulationEvent::PeerHello { addr, commit })
                     .expect("channel closed");
@@ -432,6 +559,7 @@ impl ListenTask {
                     }
                     _ => {}
                 }
+                connection.last_input = Some(now);
                 let timing = Timing {
                     sent: None,
                     received,
@@ -446,37 +574,75 @@ impl ListenTask {
             } => {
                 let (reply, ended) = connection.inbox.abandoned(session, sequence);
                 if ended {
-                    self.emulation_proxy.remove(addr);
+                    self.left(addr);
                 }
                 self.listener.reply(addr, reply).await;
             }
+            Message::WayBack { session, stretches } => {
+                let known = connection.way_back;
+                // it may have been delayed
+                if late || known.is_some_and(|(last, _)| session < last) {
+                    return;
+                }
+                connection.way_back = Some((session, stretches));
+                if connection.placed && known != connection.way_back {
+                    self.tell_way_back(addr);
+                }
+            }
             // only the listen side sends its displays
-            Message::Received { .. } | Message::Displays(_) | Message::WayBack { .. } => {}
+            Message::Received { .. } | Message::Displays(_) => {}
         }
+    }
+
+    /// where the cursor leads back to this peer
+    fn tell_way_back(&self, addr: SocketAddr) {
+        let connection = self.connections.get(&addr);
+        let Some((_, stretches)) = connection.and_then(|c| c.way_back) else {
+            return;
+        };
+        let way_back = stretches
+            .iter()
+            .map(|s| (from_proto_pos(s.pos), s.from, s.to))
+            .collect();
+        self.event_tx
+            .send(EmulationEvent::WayBack { addr, way_back })
+            .expect("channel closed");
     }
 
     /// An event which takes effect now.
     async fn handle_event(&mut self, event: ProtoEvent, addr: SocketAddr, timing: Timing) {
         match event {
-            ProtoEvent::Enter(pos) => {
-                let Some(connection) = self.connections.get(&addr) else {
+            ProtoEvent::Enter(pos) | ProtoEvent::EnterAt { pos, .. } => {
+                let Some(connection) = self.connections.get_mut(&addr) else {
                     return;
                 };
+                connection.controls = true;
+                connection.placed = matches!(event, ProtoEvent::EnterAt { .. });
                 log::info!("releasing capture: {addr} entered this device");
                 self.emulation_proxy.flush(addr);
+                if let ProtoEvent::EnterAt { x, y, .. } = event {
+                    self.emulation_proxy.place(x, y);
+                }
                 self.event_tx
                     .send(EmulationEvent::ReleaseNotify)
                     .expect("channel closed");
                 self.event_tx
                     .send(EmulationEvent::Entered {
                         addr,
-                        pos: to_ipc_pos(pos),
+                        pos: from_proto_pos(pos),
                         fingerprint: connection.fingerprint.clone(),
                     })
                     .expect("channel closed");
+                if connection.placed {
+                    self.tell_way_back(addr);
+                }
             }
-            ProtoEvent::Leave(_) => self.emulation_proxy.remove(addr),
-            ProtoEvent::Input(event) => self.emulation_proxy.consume(event, addr, timing),
+            ProtoEvent::Leave(_) => self.left(addr),
+            ProtoEvent::Input(event) => {
+                // it always needs a way back while its input takes effect
+                self.set_controls(addr, true);
+                self.emulation_proxy.consume(event, addr, timing)
+            }
             _ => {}
         }
     }
@@ -500,6 +666,8 @@ enum ProxyRequest {
     Reconcile(SocketAddr, Codes),
     /// The peer enters or is about to leave: do not hold back its motion.
     Flush(SocketAddr),
+    /// Put the cursor there.
+    Place(i32, i32),
     Remove(SocketAddr),
     Terminate,
     Reenable,
@@ -579,6 +747,12 @@ impl EmulationProxy {
             .expect("channel closed");
     }
 
+    fn place(&self, x: i32, y: i32) {
+        self.request_tx
+            .send(ProxyRequest::Place(x, y))
+            .expect("channel closed");
+    }
+
     fn remove(&self, addr: SocketAddr) {
         self.request_tx
             .send(ProxyRequest::Remove(addr))
@@ -637,6 +811,7 @@ impl EmulationTask {
                     ProxyRequest::Input(..)
                     | ProxyRequest::Reconcile(..)
                     | ProxyRequest::Flush(..)
+                    | ProxyRequest::Place(..)
                     | ProxyRequest::Remove(..) => {}
                 }
             }
@@ -743,6 +918,7 @@ impl EmulationTask {
                             emulation.destroy(handle).await;
                         }
                     }
+                    ProxyRequest::Place(x, y) => emulation.place(x, y),
                     ProxyRequest::Terminate => break Ok(()),
                     ProxyRequest::Reenable => continue,
                 },
@@ -773,15 +949,6 @@ impl EmulationTask {
     }
 }
 
-fn to_ipc_pos(pos: Position) -> lan_mouse_ipc::Position {
-    match pos {
-        Position::Left => lan_mouse_ipc::Position::Left,
-        Position::Right => lan_mouse_ipc::Position::Right,
-        Position::Top => lan_mouse_ipc::Position::Top,
-        Position::Bottom => lan_mouse_ipc::Position::Bottom,
-    }
-}
-
 async fn wait_for_termination(rx: &mut Receiver<ProxyRequest>) {
     loop {
         match rx.recv().await.expect("channel closed") {
@@ -789,7 +956,7 @@ async fn wait_for_termination(rx: &mut Receiver<ProxyRequest>) {
             ProxyRequest::Input(..) | ProxyRequest::Reconcile(..) | ProxyRequest::Flush(_) => {
                 continue;
             }
-            ProxyRequest::Remove(_) => continue,
+            ProxyRequest::Remove(_) | ProxyRequest::Place(..) => continue,
             ProxyRequest::Reenable => continue,
         }
     }
@@ -825,6 +992,8 @@ mod tests {
     use std::future::Future;
     use tokio::task::LocalSet;
     use webrtc_util::{Conn, conn::conn_pipe::pipe};
+
+    use lan_mouse_proto::Position;
 
     const MS: Duration = Duration::from_millis(1);
     const ENTER: Message = Message::Event(ProtoEvent::Enter(Position::Left));
@@ -900,6 +1069,8 @@ mod tests {
                     connections: HashMap::new(),
                     peers: HashMap::new(),
                     deliveries: vec![],
+                    displays: Default::default(),
+                    displays_sent: None,
                 },
                 requests,
                 events,
@@ -1189,6 +1360,130 @@ mod tests {
             assert_eq!(test.requests(), [Request::Remove]);
             assert_eq!(test.send(20, 0, abandon).await, [closed(1, 2)]);
             assert_eq!(test.requests(), []);
+        });
+    }
+
+    fn hello_with(capabilities: Capabilities) -> Message {
+        Message::Hello {
+            commit: *b"01234567",
+            capabilities,
+        }
+    }
+
+    fn way_back(session: u32, to: i32) -> Message {
+        let stretch = Stretch {
+            pos: Position::Left,
+            from: 0,
+            to,
+        };
+        Message::WayBack {
+            session,
+            stretches: [stretch].into_iter().collect(),
+        }
+    }
+
+    /// The way back, `Err` if there is none because the peer has left.
+    fn ways(test: &mut Test) -> Vec<Result<i32, bool>> {
+        let mut ways = vec![];
+        while let Some(Some(event)) = test.events.recv().now_or_never() {
+            match event {
+                EmulationEvent::WayBack { way_back, .. } => ways.push(Ok(way_back[0].2)),
+                EmulationEvent::Left { .. } => ways.push(Err(false)),
+                EmulationEvent::Controls { .. } => ways.push(Err(true)),
+                _ => {}
+            }
+        }
+        ways
+    }
+
+    #[test]
+    fn only_peers_which_support_it_are_told_about_displays() {
+        run(async {
+            let displays = [Rect::new(-10, 0, 1500, 1000)];
+            let expected = Message::Displays(arrangement::to_proto(&displays));
+            let before = Capabilities::SESSIONS | Capabilities::SCROLL;
+            for (capabilities, told) in [
+                (Capabilities::ALL, vec![expected]),
+                (before, vec![]),
+                (Capabilities::NONE, vec![]),
+            ] {
+                let mut test = Test::new().await;
+                test.task.displays = arrangement::to_proto(&displays);
+                assert_eq!(test.send(0, 0, hello_with(capabilities)).await, told);
+                // and when they change
+                test.task.send_displays(test.start).await;
+                assert_eq!(received(&test.peers[0]), told);
+            }
+        });
+    }
+
+    #[test]
+    fn peer_says_where_the_cursor_comes_back() {
+        run(async {
+            let mut test = Test::new().await;
+            let now = test.start;
+            // nothing happens before it enters
+            test.send(0, 0, way_back(1, 100)).await;
+            assert_eq!(ways(&mut test), []);
+            let at = ProtoEvent::EnterAt {
+                pos: Position::Left,
+                x: 1,
+                y: 50,
+            };
+            let (mut outbox, enter) = Outbox::enter(1, at, now, 0);
+            test.send(0, 0, Message::Frame(enter)).await;
+            assert_eq!(ways(&mut test), [Ok(100)]);
+            // repeated, changed, and one which was delayed
+            for (session, to) in [(1, 100), (1, 200), (0, 100)] {
+                test.send(10, 0, way_back(session, to)).await;
+            }
+            assert_eq!(ways(&mut test), [Ok(200)]);
+            let crossed = CrossedAt {
+                pos: input_capture::Position::Left,
+                x: 0,
+                y: 60,
+            };
+            let addr = test.addrs[0];
+            test.task.release(addr, Some(crossed), now).await;
+            let leave = ProtoEvent::LeaveAt {
+                pos: Position::Left,
+                x: 0,
+                y: 60,
+            };
+            assert_eq!(received(&test.peers[0]), [leave.into()]);
+            assert_eq!(ways(&mut test), []);
+            for frame in outbox.leave(now, 0) {
+                test.send(20, 0, Message::Frame(frame)).await;
+            }
+            assert_eq!(ways(&mut test), [Err(false)]);
+
+            // without a place, it does not know the answer to it either
+            let (_, enter) = Outbox::enter(2, Position::Left, now, 0);
+            test.send(30, 0, Message::Frame(enter)).await;
+            received(&test.peers[0]);
+            test.task.release(addr, Some(crossed), now).await;
+            assert_eq!(received(&test.peers[0]), [LEAVE]);
+            assert_eq!(ways(&mut test), []);
+        });
+    }
+
+    #[test]
+    fn peer_always_has_a_way_back_while_its_input_takes_effect() {
+        run(async {
+            let mut test = Test::new().await;
+            for message in [ENTER, input(1), LEAVE] {
+                test.send(0, 0, message).await;
+            }
+            assert_eq!(ways(&mut test), [Err(false)]);
+            // `Enter` has overtaken `Leave`, or was lost
+            test.send(300, 0, input(0)).await;
+            test.send(301, 0, input(1)).await;
+            assert_eq!(ways(&mut test), [Err(true)]);
+            // somebody else uses this device, the peer is not in the way
+            let addr = test.addrs[0];
+            test.task.release(addr, None, test.start + MS * 700).await;
+            test.task.release(addr, None, test.start + MS * 900).await;
+            assert_eq!(ways(&mut test), [Err(false)]);
         });
     }
 }

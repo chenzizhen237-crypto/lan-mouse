@@ -100,6 +100,36 @@ enters the other device and ends when it leaves.
 
 See `lan-mouse-proto/src/message.rs` for the format and `src/session.rs` for both ends.
 
+## Arrangement of the Displays
+Every device has a place next to the displays of this one, like in the display settings of macOS. The pointer crosses only
+where they touch, and appears at the same height on the other side. `lan-mouse-ipc/src/layout.rs` contains the geometry,
+which the daemon and the frontend share.
+
+- `place` in the configuration is the top left corner of the displays of the other device, in the coordinates of our own
+  displays. All its displays are moved together. They touch ours, and never overlap anything.
+- `displays` is what the device last told about its displays, for when it is offline. Before it ever did, 1920x1080 is
+  assumed.
+- `position` is still written, for older versions. A client without a `place` has that whole side: it leads to the whole
+  opposite side, in proportion. Another device which has a place on that side comes first there.
+- If displays are added, removed or changed, each device moves to the nearest free place on the same side. The configured
+  place stays the same, so it returns together with a display.
+
+The device which is entered from owns the arrangement. Nothing about it is shared:
+
+- The device which accepts a connection sends its displays every 2s and when they change. This only affects the size of its
+  own block.
+- When the pointer crosses, `EnterAt` contains the point where it appears. `WayBack` says at which parts of the edges it
+  comes back in this session. It is sent before and then every 100ms, so losing it does not matter.
+- When the pointer gets there, the answer is `LeaveAt` with that point, and the pointer continues at the matching place.
+- While a device is controlled, its own arrangement of the controlling device has no effect. Its other clients are still
+  reached as usual.
+
+So if both users have arranged the devices differently, each direction follows the device on which it begins, and always
+leads back to where it came from. There is nothing to resolve if both change something at the same time.
+
+If the displays of either device are not known, or the other one runs an older version, a whole side leads to a whole side
+as before. So far only macOS knows its displays.
+
 ## Touchpad Gestures
 Scrolling with a touchpad consists of a gesture, which begins, changes and ends, and of the momentum after it. If both
 devices support it, each scroll event contains its phase and its distance on both axes, in points and in lines with
