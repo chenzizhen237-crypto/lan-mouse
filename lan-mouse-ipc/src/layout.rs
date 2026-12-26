@@ -272,6 +272,8 @@ fn within(ours: &[Rect], room: &Rect, block: &Block) -> Rect {
 
 /// The room this block should get because it has grown, `None` if it does not need any
 /// or if something else is there. Nothing which matters to the others changes by this.
+/// It keeps all the space it had. If there is not enough on one side of that, it also
+/// grows to the other side, as little as possible.
 pub fn grown(ours: &[Rect], blocks: &[Block], i: usize) -> Option<(i32, i32)> {
     let block = blocks.get(i)?;
     let size = (

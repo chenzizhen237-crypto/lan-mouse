@@ -110,8 +110,9 @@ which the daemon and the frontend share.
 - `displays` is what the device last told about its displays, for when it is offline. Before it ever did, 1920x1080 is
   assumed. They are saved after they have not changed for 5s, and at most once a minute.
 - `room` is the size of the space which is kept for the device. If its displays become larger, it gets more, but only if
-  nothing else is there. Otherwise a part of them is not shown and cannot be crossed, until the user moves the device. So
-  a device never moves another one, or its crossing, by what it tells about itself.
+  nothing else is there. If there is not enough space below it, for instance, it also grows upwards. Otherwise a part of
+  them is not shown and cannot be crossed, until the user moves the device. So a device never moves another one, or its
+  crossing, by what it tells about itself.
 - Devices which are switched off are placed after all others, so they are never in the way.
 - `position` is still written, for older versions. A client without a `place` has that whole side: it leads to the whole
   opposite side, in proportion. No other side ever leads to it, even if there is no space to show it there. Another

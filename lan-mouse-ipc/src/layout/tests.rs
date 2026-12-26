@@ -204,7 +204,8 @@ fn changed_displays_never_make_a_block_unreachable() {
 fn block_stays_in_its_room() {
     for (place, side) in [
         (p(1500, 900), Right),
-        (p(1500, -1100), Right),
+        // it reaches down to 80
+        (p(1500, -1000), Right),
         (p(-1920, 40), Left),
         (p(-1800, -1080), Top),
         (p(1400, 1000), Bottom),
@@ -225,34 +226,45 @@ fn block_stays_in_its_room() {
 #[test]
 fn block_grows_where_it_stands_and_only_into_free_space() {
     let mut blocks = [
-        block((600, 400), Some(p(-600, 0)), Left),
+        block((600, 300), Some(p(-600, 100)), Left),
+        // one ends at 48, the other one begins at 500
+        block((600, 400), Some(p(-600, -352)), Left),
         block((600, 400), Some(p(-600, 500)), Left),
         block((600, 400), None, Right),
     ];
     let before = arrange(&[LAPTOP], &blocks);
-    // no longer than the gap
-    for (size, expected) in [((900, 500), Some((900, 500))), ((900, 501), None)] {
+    for (height, y) in [
+        (400, Some(100)),
+        // one more than there is below it, so it also grows upwards
+        (401, Some(99)),
+        // all there is
+        (452, Some(48)),
+        (453, None),
+    ] {
+        let size = (900, height);
         blocks[0].size = size;
-        assert_eq!(grown(&[LAPTOP], &blocks, 0), expected);
+        assert_eq!(grown(&[LAPTOP], &blocks, 0), y.map(|_| size));
+        if let Some(y) = y {
+            let mut blocks = blocks;
+            blocks[0].room = size;
+            let after = arrange(&[LAPTOP], &blocks);
+            assert_eq!(after[0], Rect::new(-900, y, 900, height));
+            assert_eq!(after[1..], before[1..]);
+            check(&[LAPTOP], &after);
+        }
     }
-    blocks[0] = Block {
-        size: (900, 500),
-        room: (900, 500),
-        ..blocks[0]
-    };
-    let after = arrange(&[LAPTOP], &blocks);
-    assert_eq!(after[0], Rect::new(-900, 0, 900, 500));
-    assert_eq!(after[1..], before[1..]);
+    blocks[0].size = (900, 452);
+    blocks[0].room = (900, 452);
     // it is smaller than its room, or there is none for it
     assert_eq!(grown(&[LAPTOP], &blocks, 1), None);
-    assert_eq!(grown(&[LAPTOP], &blocks, 3), None);
+    assert_eq!(grown(&[LAPTOP], &blocks, 4), None);
     // what is off makes room
-    blocks[1].active = false;
+    blocks[2].active = false;
     blocks[0].size = (900, 600);
     assert_eq!(grown(&[LAPTOP], &blocks, 0), Some((900, 600)));
     // but does not take any
     blocks[0].active = false;
-    blocks[1].active = true;
+    blocks[2].active = true;
     assert_eq!(grown(&[LAPTOP], &blocks, 0), None);
 }
 
