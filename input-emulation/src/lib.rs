@@ -27,10 +27,13 @@ mod libei;
 #[cfg(target_os = "macos")]
 mod macos;
 
-// only macOS needs this, but it is tested everywhere
+// only macOS needs these, but they are tested everywhere
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod cursor;
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod key_repeat;
 
 /// fallback input emulation (logs events)
 mod dummy;

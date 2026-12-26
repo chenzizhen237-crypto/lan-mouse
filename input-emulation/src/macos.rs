@@ -4,6 +4,7 @@ use super::{
     Emulation, EmulationHandle,
     cursor::{CursorTracker, Display, Point, Screen},
     error::EmulationError,
+    key_repeat::{KeyRepeat, Keyboard},
 };
 use async_trait::async_trait;
 use bitflags::bitflags;
@@ -25,14 +26,10 @@ use keycode::{KeyMap, KeyMapping};
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::{sync::Notify, task::JoinHandle};
 
 use super::error::MacOSEmulationCreationError;
 
-const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(500);
-const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
 const DOUBLE_CLICK_INTERVAL: Duration = Duration::from_millis(500);
 
 /// lines scrolled per wheel detent (120 units)
@@ -42,8 +39,7 @@ pub(crate) struct MacOSEmulation {
     /// global event source for all events
     event_source: CGEventSource,
     cursor: CursorTracker,
-    /// task handle for key repeats
-    repeat_task: Option<JoinHandle<()>>,
+    key_repeat: KeyRepeat<MacKeyboard>,
     /// current state of the mouse buttons (tracked by evdev button code)
     pressed_buttons: HashSet<u32>,
     /// button previously pressed (evdev button code)
@@ -57,8 +53,6 @@ pub(crate) struct MacOSEmulation {
     modifier_keys: u64,
     /// current modifier state
     modifier_state: Rc<Cell<XMods>>,
-    /// notify to cancel key repeats
-    notify_repeat_task: Arc<Notify>,
     /// cached key for `natural_scroll_enabled`
     natural_scroll_key: CFString,
     /// accumulates high-resolution scroll into whole lines
@@ -121,6 +115,11 @@ impl MacOSEmulation {
 
         let event_source = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
             .map_err(|_| MacOSEmulationCreationError::EventSourceCreation)?;
+        let modifier_state = Rc::new(Cell::new(XMods::empty()));
+        let keyboard = MacKeyboard {
+            event_source: event_source.clone(),
+            modifiers: modifier_state.clone(),
+        };
         Ok(Self {
             event_source,
             cursor: CursorTracker::default(),
@@ -128,62 +127,37 @@ impl MacOSEmulation {
             previous_button: None,
             previous_button_click: None,
             button_click_state: 0,
-            repeat_task: None,
-            notify_repeat_task: Arc::new(Notify::new()),
+            key_repeat: KeyRepeat::new(keyboard),
             modifier_keys: 0,
-            modifier_state: Rc::new(Cell::new(XMods::empty())),
+            modifier_state,
             natural_scroll_key: CFString::new("com.apple.swipescrolldirection"),
             scroll_accumulator: Scroll120Accumulator::new(120 / LINES_PER_STEP),
         })
     }
+}
 
-    async fn spawn_repeat_task(&mut self, key: u16) {
-        // there can only be one repeating key and it's
-        // always the last to be pressed
-        self.cancel_repeat_task().await;
-        // initial key event
-        key_event(self.event_source.clone(), key, 1, self.modifier_state.get());
-        // repeat task
-        let event_source = self.event_source.clone();
-        let notify = self.notify_repeat_task.clone();
-        let modifiers = self.modifier_state.clone();
-        let repeat_task = tokio::task::spawn_local(async move {
-            let stop = tokio::select! {
-                _ = tokio::time::sleep(DEFAULT_REPEAT_DELAY) => false,
-                _ = notify.notified() => true,
-            };
-            if !stop {
-                loop {
-                    key_event(event_source.clone(), key, 1, modifiers.get());
-                    tokio::select! {
-                        _ = tokio::time::sleep(DEFAULT_REPEAT_INTERVAL) => {},
-                        _ = notify.notified() => break,
-                    }
-                }
-            }
-            // Always release the key with the correct CGKeyCode, regardless of
-            // whether the repeat loop ran. This matches @feschber's review
-            // request: "still release the key repeat task but with the correct
-            // code."
-            //
-            // Do NOT call update_modifiers here: `key` is a Mac CGKeyCode but
-            // update_modifiers expects a Linux evdev scancode, and the two
-            // codespaces collide (e.g. Mac LeftShift=56 == Linux KeyLeftAlt=56,
-            // Mac Down=125 == Linux KeyLeftMeta=125), corrupting modifier
-            // state for chords like Shift+Option+X or Cmd+Down. Modifier state
-            // is owned by the main consume() loop, which already calls
-            // update_modifiers with the correct Linux scancode on the real key
-            // release event from the client.
-            key_event(event_source.clone(), key, 0, modifiers.get());
-        });
-        self.repeat_task = Some(repeat_task);
-    }
+#[derive(Clone)]
+struct MacKeyboard {
+    event_source: CGEventSource,
+    modifiers: Rc<Cell<XMods>>,
+}
 
-    async fn cancel_repeat_task(&mut self) {
-        if let Some(task) = self.repeat_task.take() {
-            self.notify_repeat_task.notify_waiters();
-            let _ = task.await;
-        }
+impl Keyboard for MacKeyboard {
+    /// Posts a key with the current modifiers.
+    ///
+    /// Do NOT call update_modifiers here: `key` is a Mac CGKeyCode but
+    /// update_modifiers expects a Linux evdev scancode, and the two codespaces
+    /// collide (e.g. Mac LeftShift=56 == Linux KeyLeftAlt=56, Mac Down=125 ==
+    /// Linux KeyLeftMeta=125), corrupting modifier state for chords like
+    /// Shift+Option+X or Cmd+Down. Modifier state is owned by consume(), which
+    /// calls update_modifiers with the Linux scancode of the client's event.
+    fn post(&self, key: u16, pressed: bool) {
+        key_event(
+            self.event_source.clone(),
+            key,
+            pressed.into(),
+            self.modifiers.get(),
+        );
     }
 }
 
@@ -606,8 +580,8 @@ impl Emulation for MacOSEmulation {
                     } else {
                         match state {
                             // pressed
-                            1 => self.spawn_repeat_task(code).await,
-                            _ => self.cancel_repeat_task().await,
+                            1 => self.key_repeat.press(code),
+                            _ => self.key_repeat.release(),
                         }
                     }
                 }
@@ -635,7 +609,9 @@ impl Emulation for MacOSEmulation {
 
     async fn destroy(&mut self, _handle: EmulationHandle) {}
 
-    async fn terminate(&mut self) {}
+    async fn terminate(&mut self) {
+        self.key_repeat.release();
+    }
 
     fn resync(&mut self) {
         self.cursor.resync();
