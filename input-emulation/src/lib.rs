@@ -115,6 +115,19 @@ impl Pressed {
         }
     }
 
+    /// Remove and return everything for which `is_held` is false.
+    fn take_except(&mut self, is_held: impl Fn(u32) -> bool) -> Self {
+        let take = |codes: &mut HashSet<u32>| {
+            let (held, rest) = codes.iter().partition(|&&code| is_held(code));
+            *codes = held;
+            rest
+        };
+        Self {
+            keys: take(&mut self.keys),
+            buttons: take(&mut self.buttons),
+        }
+    }
+
     /// Release events for everything held.
     fn into_releases(self) -> impl Iterator<Item = Event> {
         let keys = self.keys.into_iter().map(|key| {
@@ -276,6 +289,22 @@ impl InputEmulation {
         Ok(())
     }
 
+    /// Releases every key and pointer button for which `is_held` is false.
+    pub async fn release_except(
+        &mut self,
+        handle: EmulationHandle,
+        is_held: impl Fn(u32) -> bool,
+    ) -> Result<(), EmulationError> {
+        let Some(pressed) = self.pressed.get_mut(&handle) else {
+            return Ok(());
+        };
+        let stuck = pressed.take_except(is_held);
+        for event in stuck.into_releases() {
+            self.emulation.consume(event, handle).await?;
+        }
+        Ok(())
+    }
+
     /// Something else may have moved the cursor, e.g. because a peer has just
     /// entered this device.
     pub fn resync(&mut self) {
@@ -364,6 +393,31 @@ mod tests {
         emulation.consume(button(1), 0).await.unwrap();
         emulation.destroy(0).await;
         assert_eq!(buttons(&events), [button(1), button(0)]);
+    }
+
+    #[tokio::test]
+    async fn only_what_is_not_held_anymore_is_released() {
+        let (mut emulation, events) = emulation();
+        let key = |key, state| {
+            Event::Keyboard(KeyboardEvent::Key {
+                time: 0,
+                key,
+                state,
+            })
+        };
+        emulation.create(0).await;
+        for event in [button(1), key(42, 1), key(54, 1)] {
+            emulation.consume(event, 0).await.unwrap();
+        }
+        events.lock().unwrap().clear();
+        // the left shift key is not held, a key which was never pressed is
+        let held = [54, 30, BTN_LEFT];
+        let is_held = |code| held.contains(&code);
+        emulation.release_except(0, is_held).await.unwrap();
+        assert_eq!(*events.lock().unwrap(), [key(42, 0)]);
+        // once
+        emulation.release_except(0, is_held).await.unwrap();
+        assert_eq!(events.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

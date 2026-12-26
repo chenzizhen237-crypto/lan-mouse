@@ -11,7 +11,7 @@ use input_capture::{
     WindowIdentifier,
 };
 use input_event::{Event, KeyboardEvent, scancode};
-use lan_mouse_proto::ProtoEvent;
+use lan_mouse_proto::{Capabilities, Frame, Message, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use tokio::{
     task::{JoinHandle, spawn_local},
@@ -25,6 +25,7 @@ use crate::{
     latency::{self, Stage},
     peer_health::HEARTBEAT_INTERVAL,
     recovery::{Exit, Recovery},
+    session::{GaveUp, Outbox, Reply},
 };
 
 pub(crate) struct Capture {
@@ -105,6 +106,9 @@ impl Capture {
             cancellation_token: cancellation_token.clone(),
             edges: Default::default(),
             conn,
+            outbox: None,
+            leaving: vec![],
+            next_session: 1,
             event_tx,
             request_rx,
             release_bind: Rc::new(RefCell::new(release_bind)),
@@ -199,6 +203,11 @@ struct CaptureTask {
     backend: Option<input_capture::Backend>,
     cancellation_token: CancellationToken,
     conn: LanMouseConnection,
+    /// what the active client was sent, if it supports sessions
+    outbox: Option<Outbox>,
+    /// sessions whose end was not acknowledged yet
+    leaving: Vec<(CaptureHandle, Outbox)>,
+    next_session: u32,
     /// all captures and whether they may be used
     edges: Edges,
     event_tx: Sender<ICaptureEvent>,
@@ -215,6 +224,7 @@ impl CaptureTask {
             self.conn.forget(handle);
         }
         self.edges.remove(handle);
+        self.leaving.retain(|&(h, _)| h != handle);
     }
 
     /// Tell the backend at which positions it may capture.
@@ -338,38 +348,17 @@ impl CaptureTask {
         let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
         heartbeat.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
+            let resend = self.next_resend();
             tokio::select! {
                 _ = heartbeat.tick() => self.heartbeat(capture).await?,
                 event = capture.next() => match event {
                     Some(event) => self.handle_capture_event(capture, event?).await?,
                     None => return Ok(()),
                 },
-                (handle, event) = self.conn.recv() => {
-                    if let Some(active) = self.active_client {
-                        if handle != active {
-                            // we only care about events coming from the client we are currently connected to
-                            // only `Ack` and `Leave` are relevant
-                            continue
-                        }
-                    }
-
-                    match event {
-                        // connection acknowlegded => set state to Sending
-                        ProtoEvent::Ack(_) => {
-                            log::info!("client {handle} acknowledged the connection!");
-                            self.state = State::Sending;
-                        }
-                        // client disconnected. Before the `Ack`, this can
-                        // only be a leftover of an earlier capture.
-                        ProtoEvent::Leave(_)
-                            if self.active_client.is_some() && self.state == State::Sending =>
-                        {
-                            log::info!("releasing capture: left remote client device region");
-                            self.release_capture(capture).await?;
-                        },
-                        _ => {}
-                    }
+                (handle, message) = self.conn.recv() => {
+                    self.handle_message(capture, handle, message).await?
                 },
+                _ = sleep_until(resend) => self.resend(capture).await?,
                 e = self.request_rx.recv() => match e.expect("channel closed") {
                     CaptureRequest::Reenable => { /* already active */ },
                     CaptureRequest::Release => self.release_capture(capture).await?,
@@ -402,6 +391,113 @@ impl CaptureTask {
             }
         }
         Ok(())
+    }
+
+    async fn handle_message(
+        &mut self,
+        capture: &mut InputCapture,
+        handle: CaptureHandle,
+        message: Message,
+    ) -> Result<(), CaptureError> {
+        if let Message::Received {
+            session,
+            sequence,
+            closed,
+        } = message
+        {
+            self.leaving.retain_mut(|(h, outbox)| {
+                *h != handle || outbox.handle_reply(session, sequence, closed) != Reply::Closed
+            });
+        }
+        if self.active_client.is_some_and(|active| active != handle) {
+            // we only care about events coming from the client we are currently connected to
+            // only `Ack` and `Leave` are relevant
+            return Ok(());
+        }
+
+        match message {
+            // connection acknowlegded => set state to Sending
+            Message::Event(ProtoEvent::Ack(_)) => {
+                log::info!("client {handle} acknowledged the connection!");
+                self.state = State::Sending;
+            }
+            Message::Received {
+                session,
+                sequence,
+                closed,
+            } => {
+                let outbox = self.outbox.as_mut();
+                match outbox.map(|o| o.handle_reply(session, sequence, closed)) {
+                    Some(Reply::Entered) => {
+                        log::info!("client {handle} acknowledged the connection!");
+                        self.state = State::Sending;
+                    }
+                    Some(Reply::Closed) => {
+                        log::warn!(
+                            "releasing capture: client {handle} does not take input anymore"
+                        );
+                        self.release_capture_with(capture, false).await?;
+                    }
+                    Some(Reply::Nothing) | None => {}
+                }
+            }
+            // client disconnected. Before the `Ack`, this can
+            // only be a leftover of an earlier capture.
+            Message::Event(ProtoEvent::Leave(_))
+                if self.active_client.is_some() && self.state == State::Sending =>
+            {
+                log::info!("releasing capture: left remote client device region");
+                self.release_capture(capture).await?;
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// when input has to be sent again
+    fn next_resend(&self) -> Option<Instant> {
+        let leaving = self.leaving.iter().map(|(_, outbox)| outbox);
+        let outboxes = self.outbox.iter().chain(leaving);
+        outboxes.filter_map(Outbox::due).min()
+    }
+
+    async fn resend(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
+        let now = Instant::now();
+        for (handle, mut outbox) in std::mem::take(&mut self.leaving) {
+            // the client releases everything on its own if this fails
+            let sent = match outbox.resend(now) {
+                Ok(frames) => self.send_frames(frames, handle).await,
+                Err(GaveUp) => false,
+            };
+            if sent {
+                self.leaving.push((handle, outbox));
+            } else {
+                log::debug!("client {handle} did not acknowledge the end of a capture");
+            }
+        }
+        let Some((handle, outbox)) = self.active_client.zip(self.outbox.as_mut()) else {
+            return Ok(());
+        };
+        let sent = match outbox.resend(now) {
+            Ok(frames) => self.send_frames(frames, handle).await,
+            Err(GaveUp) => false,
+        };
+        if !sent {
+            log::warn!("releasing capture: client {handle} does not receive input");
+            return self.release_failed(capture, handle).await;
+        }
+        Ok(())
+    }
+
+    /// Returns whether all of them were sent.
+    async fn send_frames(&self, frames: Vec<Frame>, handle: CaptureHandle) -> bool {
+        for frame in frames {
+            if let Err(e) = self.conn.send(Message::Frame(frame), handle).await {
+                log::debug!("failed to send to client {handle}: {e}");
+                return false;
+            }
+        }
+        true
     }
 
     async fn heartbeat(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
@@ -438,9 +534,12 @@ impl CaptureTask {
         let Some(handle) = self.active_client else {
             return Ok(());
         };
-        if let Err(e) = self.conn.send(ProtoEvent::Ping, handle).await {
-            log::warn!("releasing capture: {e}");
-            return self.release_failed(capture, handle).await;
+        let held = self.outbox.as_ref().map(Outbox::held);
+        for message in [Some(ProtoEvent::Ping.into()), held].into_iter().flatten() {
+            if let Err(e) = self.conn.send(message, handle).await {
+                log::warn!("releasing capture: {e}");
+                return self.release_failed(capture, handle).await;
+            }
         }
         Ok(())
     }
@@ -492,35 +591,59 @@ impl CaptureTask {
 
         let opposite_pos = to_proto_pos(pos.opposite());
 
-        let event = match event {
+        let sessions = self
+            .conn
+            .capabilities(handle)
+            .contains(Capabilities::SESSIONS);
+        let (now, clock) = (Instant::now(), latency::clock_micros());
+        let mut entered = None;
+        let message = match event {
             CaptureEvent::Released | CaptureEvent::Crossed => unreachable!("handled above"),
-            CaptureEvent::Begin => ProtoEvent::Enter(opposite_pos),
+            CaptureEvent::Begin if sessions => {
+                let session = self.next_session;
+                self.next_session += 1;
+                let (outbox, frame) = Outbox::enter(session, opposite_pos, now, clock);
+                entered = Some(outbox);
+                Message::Frame(frame)
+            }
+            CaptureEvent::Begin => ProtoEvent::Enter(opposite_pos).into(),
             // left over from a capture which was released in the meantime
             CaptureEvent::Input(_) if self.active_client != Some(handle) => return Ok(()),
-            CaptureEvent::Input(e) => match self.state {
+            CaptureEvent::Input(e) => match (&mut self.outbox, self.state) {
+                // `Enter` is sent again until it is received, and before the input
+                (Some(outbox), _) => match outbox.input(e, now, clock) {
+                    Some(frame) => Message::Frame(frame),
+                    None => return Ok(()),
+                },
                 // connection not acknowledged, repeat `Enter` event
-                State::WaitingForAck => ProtoEvent::Enter(opposite_pos),
-                State::Sending => ProtoEvent::Input(e),
+                (None, State::WaitingForAck) => ProtoEvent::Enter(opposite_pos).into(),
+                (None, State::Sending) => ProtoEvent::Input(e).into(),
             },
         };
 
-        if let Err(e) = self.conn.send(event, handle).await {
+        if let Err(e) = self.conn.send(message, handle).await {
             const DUR: Duration = Duration::from_millis(500);
             debounce!(PREV_LOG, DUR, log::warn!("releasing capture: {e}"));
             return self.release_failed(capture, handle).await;
         }
-        if matches!(event, ProtoEvent::Input(_)) {
+        if matches!(event, CaptureEvent::Input(_)) {
             latency::record(Stage::CaptureToSend, capture.captured_at());
         }
 
         // activated a new client, now that it was told
-        if matches!(event, ProtoEvent::Enter(_)) && Some(handle) != self.active_client {
+        let activated = Some(handle) != self.active_client;
+        if event == CaptureEvent::Begin && (activated || entered.is_some()) {
+            // it does not have to release anything of an earlier session anymore
+            self.leaving.retain(|&(h, _)| h != handle);
+            self.outbox = entered;
             self.state = State::WaitingForAck;
             self.active_client.replace(handle);
             self.active_since = Instant::now();
-            self.event_tx
-                .send(ICaptureEvent::ClientEntered(handle))
-                .expect("channel closed");
+            if activated {
+                self.event_tx
+                    .send(ICaptureEvent::ClientEntered(handle))
+                    .expect("channel closed");
+            }
         }
         Ok(())
     }
@@ -559,6 +682,7 @@ impl CaptureTask {
         capture: &mut InputCapture,
         notify_peer: bool,
     ) -> Result<(), CaptureError> {
+        let outbox = self.outbox.take();
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
             // Surface the leave to the service layer so it can fire
@@ -570,6 +694,17 @@ impl CaptureTask {
                 .expect("channel closed");
             if !notify_peer {
                 capture.take_pressed_keys();
+                return capture.release().await;
+            }
+            if let Some(mut outbox) = outbox {
+                // This releases what is held. Repeated in the background until
+                // the client has received it, local input does not wait for that.
+                capture.take_pressed_keys();
+                log::info!("sending Leave event to client {handle}");
+                let frames = outbox.leave(Instant::now(), latency::clock_micros());
+                if self.send_frames(frames, handle).await {
+                    self.leaving.push((handle, outbox));
+                }
                 return capture.release().await;
             }
             // Synthesize key-up events for every key still held in the
@@ -642,6 +777,14 @@ fn to_proto_pos(pos: input_capture::Position) -> lan_mouse_proto::Position {
         input_capture::Position::Right => lan_mouse_proto::Position::Right,
         input_capture::Position::Top => lan_mouse_proto::Position::Top,
         input_capture::Position::Bottom => lan_mouse_proto::Position::Bottom,
+    }
+}
+
+/// never if there is nothing to wait for
+pub(crate) async fn sleep_until(due: Option<Instant>) {
+    match due {
+        Some(due) => tokio::time::sleep_until(due.into()).await,
+        None => std::future::pending().await,
     }
 }
 

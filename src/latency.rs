@@ -187,7 +187,7 @@ pub(crate) fn report() {
     }
 }
 
-/// Time for [`lan_mouse_proto::Message::Timed`]: microseconds since an arbitrary
+/// Time for [`lan_mouse_proto::Frame::sent`]: microseconds since an arbitrary
 /// start, wraps around every 71 minutes.
 pub(crate) fn clock_micros() -> u32 {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -209,11 +209,19 @@ impl Arrivals {
     }
 
     fn jitter(&mut self, sent: u32, received: Instant) -> Option<Duration> {
-        let (last_sent, last_received) = self.last.replace((sent, received))?;
-        // far too long as well if they arrived in the wrong order
-        let sent = Duration::from_micros(sent.wrapping_sub(last_sent).into());
-        let received = received.saturating_duration_since(last_received);
-        (sent <= MAX_SPACING).then(|| sent.abs_diff(received))
+        let Some((last_sent, last_received)) = self.last else {
+            self.last = Some((sent, received));
+            return None;
+        };
+        let between = received.saturating_duration_since(last_received);
+        // negative if this one was overtaken or sent again
+        let micros = sent.wrapping_sub(last_sent) as i32;
+        if micros <= 0 && between <= MAX_SPACING {
+            return None;
+        }
+        self.last = Some((sent, received));
+        let sent = Duration::from_micros(u64::try_from(micros).ok()?);
+        (sent <= MAX_SPACING).then(|| sent.abs_diff(between))
     }
 }
 
@@ -292,8 +300,10 @@ mod tests {
                 Some(MS * jitter)
             );
         }
-        // wrong order, and a pause
-        assert_eq!(arrivals.jitter(sent(30), start + MS * 49), None);
+        // sent again, the next one is compared with the last one before that
+        assert_eq!(arrivals.jitter(sent(24), start + MS * 49), None);
+        assert_eq!(arrivals.jitter(sent(40), start + MS * 50), Some(MS * 6));
+        // a pause
         assert_eq!(arrivals.jitter(sent(2_000), start + MS * 2_100), None);
     }
 }

@@ -7,7 +7,7 @@ use std::{
 };
 use thiserror::Error;
 
-pub use message::{Capabilities, Encoded, MAX_MESSAGE_SIZE, Message};
+pub use message::{Capabilities, Codes, Encoded, Frame, MAX_MESSAGE_SIZE, Message};
 
 mod message;
 

@@ -265,10 +265,11 @@ fn get_events(
             }
 
             // check if pressed or released
-            let state = if depressed > *modifier_state { 1 } else { 0 };
+            let changed = if depressed > *modifier_state { 1 } else { 0 };
             *modifier_state = depressed;
 
             if let Ok(key) = map_key(ev) {
+                let state = modifier_key_state(key, cg_flags).map_or(changed, u8::from);
                 let key_event = CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key {
                     time: 0,
                     key,
@@ -410,6 +411,30 @@ fn get_events(
         _ => (),
     }
     Ok(())
+}
+
+/// Whether a modifier key is down. The usual flags only tell that one of the two
+/// keys of a kind is, so that pressing the second one would look like a release.
+/// `None` if `key` is not such a key or the event does not say which one it is,
+/// which may be the case if a program created it.
+fn modifier_key_state(key: u32, flags: CGEventFlags) -> Option<bool> {
+    use scancode::Linux::*;
+    // device-dependent bits: this key, both keys (IOLLEvent.h)
+    let (bit, keys, kind) = match scancode::Linux::try_from(key).ok()? {
+        KeyLeftCtrl => (0x0001, 0x2001, CGEventFlags::CGEventFlagControl),
+        KeyRightCtrl => (0x2000, 0x2001, CGEventFlags::CGEventFlagControl),
+        KeyLeftShift => (0x0002, 0x0006, CGEventFlags::CGEventFlagShift),
+        KeyRightShift => (0x0004, 0x0006, CGEventFlags::CGEventFlagShift),
+        KeyLeftMeta => (0x0008, 0x0018, CGEventFlags::CGEventFlagCommand),
+        KeyRightMeta => (0x0010, 0x0018, CGEventFlags::CGEventFlagCommand),
+        KeyLeftAlt => (0x0020, 0x0060, CGEventFlags::CGEventFlagAlternate),
+        KeyRightAlt => (0x0040, 0x0060, CGEventFlags::CGEventFlagAlternate),
+        _ => return None,
+    };
+    if !flags.contains(kind) {
+        return Some(false);
+    }
+    (flags.bits() & keys != 0).then_some(flags.bits() & bit != 0)
 }
 
 /// The event tap callback. Local input waits for this to return, so nothing in
@@ -943,5 +968,27 @@ bitflags! {
         const Mod3Mask = (1<<5);
         const Mod4Mask = (1<<6);
         const Mod5Mask = (1<<7);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn both_modifier_keys_of_a_kind_are_told_apart() {
+        const LEFT: u32 = scancode::Linux::KeyLeftShift as u32;
+        const RIGHT: u32 = scancode::Linux::KeyRightShift as u32;
+        let shift = CGEventFlags::CGEventFlagShift.bits();
+        let state = |key, bits| modifier_key_state(key, CGEventFlags::from_bits_retain(bits));
+        // left pressed, right pressed, left released, right released
+        assert_eq!(state(LEFT, shift | 2), Some(true));
+        assert_eq!(state(RIGHT, shift | 6), Some(true));
+        assert_eq!(state(LEFT, shift | 4), Some(false));
+        assert_eq!(state(RIGHT, 0), Some(false));
+        // unknown which one it is
+        assert_eq!(state(LEFT, shift), None);
+        assert_eq!(state(scancode::Linux::KeyCapsLock as u32, shift | 2), None);
+        assert_eq!(state(scancode::Linux::KeyA as u32, 0), None);
     }
 }

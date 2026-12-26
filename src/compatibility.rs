@@ -18,12 +18,12 @@ use std::{
     net::SocketAddr,
     rc::Rc,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use input_event::{Event, KeyboardEvent, PointerEvent};
 use lan_mouse_ipc::ClientHandle;
-use lan_mouse_proto::{Capabilities, MAX_EVENT_SIZE, Position, ProtoEvent};
+use lan_mouse_proto::{Capabilities, MAX_EVENT_SIZE, Message, Position, ProtoEvent};
 use local_channel::mpsc::channel;
 use tokio::{
     task::{LocalSet, spawn_local},
@@ -41,6 +41,7 @@ use crate::{
         LanMouseListener,
         tests::{accept, authorize, certificate, loopback},
     },
+    session::{Outbox, Reply},
 };
 
 type ArcConn = Arc<dyn Conn + Send + Sync>;
@@ -273,19 +274,54 @@ fn older_senders_understand_what_we_reply() {
 }
 
 #[test]
-fn this_version_learns_what_the_other_end_supports() {
+fn both_ends_of_this_version_use_sessions() {
     run(async {
         let (client, server) = (certificate(), certificate());
         let (listener, addr) = loopback().await;
         let listener =
             LanMouseListener::with_listener(listener, server.clone(), authorize(&client));
         let mut emulation = emulation(listener);
-        let (connection, handle) = connection(addr, client, &server);
+        let (mut connection, handle) = connection(addr, client, &server);
         eventually("negotiated", || {
-            connection.capabilities(handle) == Capabilities::ALL
+            connection.capabilities(handle) == Capabilities::ALL && connection.link(handle).alive
         })
         .await;
-        // which says nothing about the next connection
+
+        // the same events as with the older versions
+        let now = Instant::now();
+        let (mut outbox, enter) = Outbox::enter(1, Position::Left, now, 0);
+        let mut frames = vec![enter];
+        for event in capture() {
+            if let ProtoEvent::Input(event) = event {
+                frames.extend(outbox.input(event, now, 0));
+            }
+        }
+        frames.extend(outbox.leave(now, 0));
+        for frame in frames {
+            let message = Message::Frame(frame);
+            connection.send(message, handle).await.expect("send");
+        }
+        let mut replies = vec![];
+        while replies.last() != Some(&Reply::Closed) {
+            let (_, message) = timeout(TIMEOUT, connection.recv()).await.expect("no reply");
+            let Message::Received {
+                session,
+                sequence,
+                closed,
+            } = message
+            else {
+                panic!("{message:?}");
+            };
+            replies.push(outbox.handle_reply(session, sequence, closed));
+        }
+        // entering, pressing and releasing a key, and leaving
+        let nothing = Reply::Nothing;
+        assert_eq!(replies, [Reply::Entered, nothing, nothing, Reply::Closed]);
+        let entered =
+            async { while !matches!(emulation.event().await, EmulationEvent::Entered { .. }) {} };
+        timeout(TIMEOUT, entered).await.expect("not entered");
+
+        // what it supports says nothing about the next connection
         connection.close(handle);
         assert_eq!(connection.capabilities(handle), Capabilities::NONE);
         emulation.terminate().await;

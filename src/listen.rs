@@ -25,7 +25,7 @@ use webrtc_util::{
 
 use crate::{
     connect::{AuthorizedKeys, verify_peer},
-    crypto, latency,
+    latency,
 };
 
 /// a peer which did not finish its handshake after this time is gone
@@ -57,6 +57,10 @@ pub(crate) enum ListenEvent {
     },
     Rejected {
         fingerprint: String,
+    },
+    /// an accepted connection does not exist anymore
+    Closed {
+        addr: SocketAddr,
     },
 }
 
@@ -266,25 +270,6 @@ impl LanMouseListener {
             }
         }
     }
-
-    pub(crate) async fn get_certificate_fingerprint(&self, addr: SocketAddr) -> Option<String> {
-        if let Some(conn) = self
-            .conns
-            .lock()
-            .await
-            .iter()
-            .find(|(a, _)| *a == addr)
-            .map(|(_, c)| c.clone())
-        {
-            let conn: &DTLSConn = conn.as_any().downcast_ref().expect("dtls conn");
-            let certs = conn.connection_state().await.peer_certificates;
-            let cert = certs.first()?;
-            let fingerprint = crypto::generate_fingerprint(cert);
-            Some(fingerprint)
-        } else {
-            None
-        }
-    }
 }
 
 fn any_address(port: u16) -> SocketAddr {
@@ -341,6 +326,8 @@ async fn read_loop(
         .position(|(a, _)| *a == addr)
         .expect("connection not found");
     conns.remove(index);
+    // fails if we are terminating
+    let _ = dtls_tx.send(ListenEvent::Closed { addr });
     Ok(())
 }
 
@@ -351,6 +338,7 @@ pub(crate) mod tests {
         client::ClientManager,
         config::ConfigClient,
         connect::{LanMouseConnection, LanMouseConnectionError, connect},
+        crypto,
     };
     use lan_mouse_ipc::ClientHandle;
     use lan_mouse_proto::ProtoEvent;

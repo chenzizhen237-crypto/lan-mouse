@@ -52,6 +52,9 @@ pub(crate) struct MacOSEmulation {
     previous_button_click: Option<Instant>,
     /// click state, i.e. number of clicks in quick succession
     button_click_state: i64,
+    /// Which modifier keys are held, as device-dependent bits: there may be two of
+    /// each kind.
+    modifier_keys: u64,
     /// current modifier state
     modifier_state: Rc<Cell<XMods>>,
     /// notify to cancel key repeats
@@ -127,6 +130,7 @@ impl MacOSEmulation {
             button_click_state: 0,
             repeat_task: None,
             notify_repeat_task: Arc::new(Notify::new()),
+            modifier_keys: 0,
             modifier_state: Rc::new(Cell::new(XMods::empty())),
             natural_scroll_key: CFString::new("com.apple.swipescrolldirection"),
             scroll_accumulator: Scroll120Accumulator::new(120 / LINES_PER_STEP),
@@ -283,16 +287,31 @@ fn key_event(event_source: CGEventSource, key: u16, state: u8, modifiers: XMods)
 /// `FlagsChanged` events. The event is built as a key-down so it gets a valid
 /// keycode; the type is then overridden to `FlagsChanged` and the *current*
 /// modifier flags (already updated by the caller) describe the new state.
-fn modifier_key_event(event_source: CGEventSource, key: u16, depressed: XMods) {
+fn modifier_key_event(event_source: CGEventSource, key: u16, depressed: XMods, held: u64) {
     let Ok(event) = CGEvent::new_keyboard_event(event_source, key, true) else {
         log::warn!("could not create modifier key event");
         return;
     };
     event.set_type(CGEventType::FlagsChanged);
-    event.set_flags(modifier_flags_changed_flags(depressed));
+    event.set_flags(modifier_flags_changed_flags(depressed, held));
     event.post(CGEventTapLocation::HID);
     log::trace!("modifier key event: {key} {depressed:?}");
 }
+
+// device-dependent bits of the modifier keys (IOLLEvent.h)
+const NX_DEVICE_L_CTRL: u64 = 0x0000_0001;
+const NX_DEVICE_L_SHIFT: u64 = 0x0000_0002;
+const NX_DEVICE_R_SHIFT: u64 = 0x0000_0004;
+const NX_DEVICE_L_CMD: u64 = 0x0000_0008;
+const NX_DEVICE_R_CMD: u64 = 0x0000_0010;
+const NX_DEVICE_L_ALT: u64 = 0x0000_0020;
+const NX_DEVICE_R_ALT: u64 = 0x0000_0040;
+const NX_DEVICE_R_CTRL: u64 = 0x0000_2000;
+
+const SHIFT_KEYS: u64 = NX_DEVICE_L_SHIFT | NX_DEVICE_R_SHIFT;
+const CTRL_KEYS: u64 = NX_DEVICE_L_CTRL | NX_DEVICE_R_CTRL;
+const ALT_KEYS: u64 = NX_DEVICE_L_ALT | NX_DEVICE_R_ALT;
+const CMD_KEYS: u64 = NX_DEVICE_L_CMD | NX_DEVICE_R_CMD;
 
 /// Builds the flag set for a modifier `FlagsChanged` event.
 ///
@@ -312,32 +331,25 @@ fn modifier_key_event(event_source: CGEventSource, key: u16, depressed: XMods) {
 /// (`deviceIndependentFlagsMask`) and ignore these bits, so emitting them is
 /// hardware-faithful and safe for every app — no VM/bundle-id detection is
 /// required. See issue #450 and https://developer.apple.com/forums/thread/766014
-fn modifier_flags_changed_flags(depressed: XMods) -> CGEventFlags {
-    // Device-dependent left/right modifier bits (IOLLEvent.h). lan-mouse collapses
-    // left and right modifiers into a single mask, so we emit the left-hand device
-    // bit; AltGr (Mod5 / ISO_Level3_Shift) is physically the right Alt, so it maps
-    // to the right Option bit.
-    const NX_DEVICE_L_CTRL: u64 = 0x0000_0001;
-    const NX_DEVICE_L_SHIFT: u64 = 0x0000_0002;
-    const NX_DEVICE_L_CMD: u64 = 0x0000_0008;
-    const NX_DEVICE_L_ALT: u64 = 0x0000_0020;
-    const NX_DEVICE_R_ALT: u64 = 0x0000_0040;
-
+///
+/// `held` are the device-dependent bits of the keys which are down. A peer may
+/// report a modifier without the key it belongs to. The left one is assumed then,
+/// except for AltGr (Mod5 / ISO_Level3_Shift), which is physically the right Alt.
+fn modifier_flags_changed_flags(depressed: XMods, held: u64) -> CGEventFlags {
     let mut device_bits: u64 = 0;
-    if depressed.contains(XMods::ShiftMask) {
-        device_bits |= NX_DEVICE_L_SHIFT;
-    }
-    if depressed.contains(XMods::ControlMask) {
-        device_bits |= NX_DEVICE_L_CTRL;
-    }
-    if depressed.contains(XMods::Mod1Mask) {
-        device_bits |= NX_DEVICE_L_ALT;
-    }
-    if depressed.contains(XMods::Mod5Mask) {
-        device_bits |= NX_DEVICE_R_ALT;
-    }
-    if depressed.contains(XMods::Mod4Mask) {
-        device_bits |= NX_DEVICE_L_CMD;
+    for (mask, keys, default) in [
+        (XMods::ShiftMask, SHIFT_KEYS, NX_DEVICE_L_SHIFT),
+        (XMods::ControlMask, CTRL_KEYS, NX_DEVICE_L_CTRL),
+        (XMods::Mod1Mask, ALT_KEYS, NX_DEVICE_L_ALT),
+        (XMods::Mod5Mask, ALT_KEYS, NX_DEVICE_R_ALT),
+        (XMods::Mod4Mask, CMD_KEYS, NX_DEVICE_L_CMD),
+    ] {
+        if depressed.contains(mask) {
+            device_bits |= match held & keys {
+                0 => default,
+                keys => keys,
+            };
+        }
     }
 
     // CGEventFlagNonCoalesced is bit 8 (0x100), the marker a real hardware
@@ -576,7 +588,8 @@ impl Emulation for MacOSEmulation {
                             }
                         },
                     };
-                    let is_modifier = update_modifiers(&self.modifier_state, key, state);
+                    let is_modifier =
+                        update_modifiers(&self.modifier_state, &mut self.modifier_keys, key, state);
                     if is_modifier {
                         // Modifier keys are posted as FlagsChanged events carrying
                         // their real keycode (see modifier_key_event). They must NOT
@@ -588,6 +601,7 @@ impl Emulation for MacOSEmulation {
                             self.event_source.clone(),
                             code,
                             self.modifier_state.get(),
+                            self.modifier_keys,
                         );
                     } else {
                         match state {
@@ -628,7 +642,9 @@ impl Emulation for MacOSEmulation {
     }
 }
 
-fn update_modifiers(modifiers: &Cell<XMods>, key: u32, state: u8) -> bool {
+/// `held` are the device-dependent bits of the modifier keys which are down.
+/// Returns whether `key` is one of them.
+fn update_modifiers(modifiers: &Cell<XMods>, held: &mut u64, key: u32, state: u8) -> bool {
     if let Ok(key) = scancode::Linux::try_from(key) {
         // Caps Lock is a LOCKING modifier: a press toggles a persistent state
         // rather than being active only while physically held. Toggle on
@@ -645,22 +661,24 @@ fn update_modifiers(modifiers: &Cell<XMods>, key: u32, state: u8) -> bool {
             }
             return true;
         }
-        let mask = match key {
-            scancode::Linux::KeyLeftShift | scancode::Linux::KeyRightShift => XMods::ShiftMask,
-            scancode::Linux::KeyLeftCtrl | scancode::Linux::KeyRightCtrl => XMods::ControlMask,
-            scancode::Linux::KeyLeftAlt | scancode::Linux::KeyRightAlt => XMods::Mod1Mask,
-            scancode::Linux::KeyLeftMeta | scancode::Linux::KeyRightMeta => XMods::Mod4Mask,
-            _ => XMods::empty(),
+        let (mask, keys, bit) = match key {
+            scancode::Linux::KeyLeftShift => (XMods::ShiftMask, SHIFT_KEYS, NX_DEVICE_L_SHIFT),
+            scancode::Linux::KeyRightShift => (XMods::ShiftMask, SHIFT_KEYS, NX_DEVICE_R_SHIFT),
+            scancode::Linux::KeyLeftCtrl => (XMods::ControlMask, CTRL_KEYS, NX_DEVICE_L_CTRL),
+            scancode::Linux::KeyRightCtrl => (XMods::ControlMask, CTRL_KEYS, NX_DEVICE_R_CTRL),
+            scancode::Linux::KeyLeftAlt => (XMods::Mod1Mask, ALT_KEYS, NX_DEVICE_L_ALT),
+            scancode::Linux::KeyRightAlt => (XMods::Mod1Mask, ALT_KEYS, NX_DEVICE_R_ALT),
+            scancode::Linux::KeyLeftMeta => (XMods::Mod4Mask, CMD_KEYS, NX_DEVICE_L_CMD),
+            scancode::Linux::KeyRightMeta => (XMods::Mod4Mask, CMD_KEYS, NX_DEVICE_R_CMD),
+            _ => return false,
         };
-        // unchanged
-        if mask.is_empty() {
-            return false;
+        match state {
+            1 => *held |= bit,
+            _ => *held &= !bit,
         }
         let mut mods = modifiers.get();
-        match state {
-            1 => mods.insert(mask),
-            _ => mods.remove(mask),
-        }
+        // the other key of the same kind may still be held
+        mods.set(mask, *held & keys != 0);
         modifiers.set(mods);
         true
     } else {
@@ -738,5 +756,33 @@ mod tests {
             assert!(!is_function_key(key), "{key:#x}");
         }
         assert!(is_arrow_key(0x7B) && !is_arrow_key(0x69));
+    }
+
+    #[test]
+    fn left_and_right_modifiers_are_distinct() {
+        const LEFT: u32 = scancode::Linux::KeyLeftShift as u32;
+        const RIGHT: u32 = scancode::Linux::KeyRightShift as u32;
+        let modifiers = Cell::new(XMods::empty());
+        let mut held = 0;
+        // key, state, keys which are held afterwards
+        for (key, state, keys) in [
+            (LEFT, 1, NX_DEVICE_L_SHIFT),
+            (RIGHT, 1, SHIFT_KEYS),
+            (LEFT, 0, NX_DEVICE_R_SHIFT),
+            (RIGHT, 0, 0),
+        ] {
+            assert!(update_modifiers(&modifiers, &mut held, key, state));
+            assert_eq!(held, keys);
+            assert_eq!(modifiers.get().contains(XMods::ShiftMask), keys != 0);
+            let flags = modifier_flags_changed_flags(modifiers.get(), held);
+            assert_eq!(flags.bits() & SHIFT_KEYS, keys);
+        }
+    }
+
+    #[test]
+    fn modifiers_without_a_key_are_the_left_ones() {
+        let bits = |mods| modifier_flags_changed_flags(mods, 0).bits() & 0x20ff;
+        assert_eq!(bits(XMods::ShiftMask), NX_DEVICE_L_SHIFT);
+        assert_eq!(bits(XMods::Mod5Mask), NX_DEVICE_R_ALT);
     }
 }

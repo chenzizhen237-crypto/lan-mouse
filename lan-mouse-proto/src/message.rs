@@ -16,6 +16,25 @@
 //!   listen side drops the connection. So the listen side always begins, and
 //!   the connect side stays silent until then.
 //! - The commit says nothing about what a peer supports.
+//!
+//! With [`Capabilities::SESSIONS`], everything the connect side sends while it
+//! captures input is a [`Frame`]. The listen side answers with
+//! [`Message::Received`], and [`Message::Held`] is repeated all the time:
+//!
+//! ```text
+//!        | <---- Frame 1: Enter ----------------- |
+//!        | ----- Received(1) -------------------> |
+//!        | <---- Frame 2: key down --- (lost)     |
+//!        | <---- Frame after 2: motion ---------- |  waits for 2
+//!        | <---- Frame 2: key down -------------- |  sent again
+//!        | ----- Received(2) -------------------> |
+//!        | <---- Held(2, keys) ------------------ |
+//!        | <---- Frame 3: key up, 4: Leave ------ |
+//!        | ----- Received(4, closed) -----------> |
+//! ```
+//!
+//! New kinds of events can be added to [`ProtoEvent`] and sent in frames, if
+//! there is another capability for them.
 
 use std::ops::BitAnd;
 
@@ -30,7 +49,10 @@ const CAPABILITIES_MARKER: [u8; 2] = *b"LM";
 
 // Types of messages which are not a [`ProtoEvent`]. Far away from the types of
 // those, so that more of them can be added.
-const TIMED: u8 = 0x80;
+// 0x80 was used during development, together with the first capability.
+const FRAME: u8 = 0x81;
+const RECEIVED: u8 = 0x82;
+const HELD: u8 = 0x83;
 
 /// what a peer understands beyond [`ProtoEvent`]s
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,10 +60,10 @@ pub struct Capabilities(u16);
 
 impl Capabilities {
     pub const NONE: Self = Self(0);
-    /// [`Message::Timed`]
-    pub const TIMED: Self = Self(1 << 0);
+    /// [`Message::Frame`], [`Message::Received`] and [`Message::Held`]
+    pub const SESSIONS: Self = Self(1 << 1);
     /// everything this version supports
-    pub const ALL: Self = Self(Self::TIMED.0);
+    pub const ALL: Self = Self(Self::SESSIONS.0);
 
     pub fn contains(self, other: Self) -> bool {
         self & other == other
@@ -56,6 +78,64 @@ impl BitAnd for Capabilities {
     }
 }
 
+/// Input of a session, which begins with [`ProtoEvent::Enter`] and ends with
+/// [`ProtoEvent::Leave`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Frame {
+    /// Increases with every session on a connection. Input of an older one is
+    /// too late and has to be ignored.
+    pub session: u32,
+    /// Counts all frames of the session, so that the latest one is known.
+    /// Does not change if a frame is sent again.
+    pub number: u32,
+    /// Counts the frames with an event, starting at 1. These are sent again until
+    /// they are received, and take effect in this order. For a frame without an
+    /// event, this is the last one before it.
+    pub sequence: u32,
+    /// when the frame was sent first, in microseconds of an arbitrary clock
+    /// which wraps around
+    pub sent: u32,
+    /// Total motion since the session began, so that nothing is missing if a
+    /// frame without an event gets lost.
+    pub x: f64,
+    pub y: f64,
+    /// happens after the motion
+    pub event: Option<ProtoEvent>,
+}
+
+/// evdev codes of keys and buttons
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Codes {
+    codes: [u16; Self::MAX],
+    len: usize,
+}
+
+impl Codes {
+    /// more than anybody has fingers
+    pub const MAX: usize = 32;
+
+    pub fn iter(&self) -> impl Iterator<Item = u32> + '_ {
+        self.codes[..self.len].iter().map(|&code| code.into())
+    }
+
+    pub fn contains(&self, code: u32) -> bool {
+        self.iter().any(|c| c == code)
+    }
+}
+
+/// Anything beyond [`Codes::MAX`] is ignored.
+impl FromIterator<u32> for Codes {
+    fn from_iter<T: IntoIterator<Item = u32>>(iter: T) -> Self {
+        let mut codes = Self::default();
+        let iter = iter.into_iter().filter_map(|code| code.try_into().ok());
+        for (slot, code) in codes.codes.iter_mut().zip(iter) {
+            *slot = code;
+            codes.len += 1;
+        }
+        codes
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Message {
     /// Understood by every version, except that [`ProtoEvent::Hello`] is
@@ -66,9 +146,23 @@ pub enum Message {
         commit: [u8; 8],
         capabilities: Capabilities,
     },
-    /// an event and when it was sent, in microseconds of an arbitrary clock
-    /// which wraps around
-    Timed { sent: u32, event: ProtoEvent },
+    /// input
+    Frame(Frame),
+    /// Reply to a [`Frame`] with an event: all up to this one were received.
+    Received {
+        session: u32,
+        sequence: u32,
+        /// The session is over, any further input is ignored. This is also the
+        /// reply to everything belonging to such a session.
+        closed: bool,
+    },
+    /// Exactly these keys and buttons are held after the given event. Sent
+    /// regularly, which also shows that the session is still going on.
+    Held {
+        session: u32,
+        sequence: u32,
+        codes: Codes,
+    },
 }
 
 impl From<ProtoEvent> for Message {
@@ -128,6 +222,18 @@ impl Reader<'_> {
         Ok(*bytes)
     }
 
+    fn u8(&mut self) -> Result<u8, ProtocolError> {
+        self.take().map(u8::from_be_bytes)
+    }
+
+    fn u16(&mut self) -> Result<u16, ProtocolError> {
+        self.take().map(u16::from_be_bytes)
+    }
+
+    fn f64(&mut self) -> Result<f64, ProtocolError> {
+        self.take().map(f64::from_be_bytes)
+    }
+
     fn u32(&mut self) -> Result<u32, ProtocolError> {
         self.take().map(u32::from_be_bytes)
     }
@@ -151,11 +257,42 @@ impl Message {
         let mut reader = Reader(bytes);
         match bytes.first() {
             None => Err(ProtocolError::Truncated),
-            Some(&TIMED) => {
-                reader.take::<1>()?;
-                Ok(Self::Timed {
+            Some(&FRAME) => {
+                reader.u8()?;
+                Ok(Self::Frame(Frame {
+                    session: reader.u32()?,
+                    number: reader.u32()?,
+                    sequence: reader.u32()?,
                     sent: reader.u32()?,
-                    event: reader.event()?,
+                    x: reader.f64()?,
+                    y: reader.f64()?,
+                    event: match reader.0 {
+                        [] => None,
+                        _ => Some(reader.event()?),
+                    },
+                }))
+            }
+            Some(&RECEIVED) => {
+                reader.u8()?;
+                Ok(Self::Received {
+                    session: reader.u32()?,
+                    sequence: reader.u32()?,
+                    closed: reader.u8()? != 0,
+                })
+            }
+            Some(&HELD) => {
+                reader.u8()?;
+                let (session, sequence) = (reader.u32()?, reader.u32()?);
+                let len = reader.u8()?.into();
+                let mut codes = [0; Codes::MAX];
+                for slot in codes.get_mut(..len).ok_or(ProtocolError::Truncated)? {
+                    *slot = reader.u16()?;
+                }
+                let codes = Codes { codes, len };
+                Ok(Self::Held {
+                    session,
+                    sequence,
+                    codes,
                 })
             }
             Some(_) => match reader.event()? {
@@ -187,18 +324,55 @@ impl Message {
                     encoded.put(&capabilities.0.to_be_bytes());
                 }
             }
-            Self::Timed { sent, event } => {
-                encoded.put(&[TIMED]);
-                encoded.put(&sent.to_be_bytes());
-                encoded.put_event(event);
+            Self::Frame(Frame {
+                session,
+                number,
+                sequence,
+                sent,
+                x,
+                y,
+                event,
+            }) => {
+                encoded.put(&[FRAME]);
+                for value in [session, number, sequence, sent] {
+                    encoded.put(&value.to_be_bytes());
+                }
+                encoded.put(&x.to_be_bytes());
+                encoded.put(&y.to_be_bytes());
+                if let Some(event) = event {
+                    encoded.put_event(event);
+                }
+            }
+            Self::Received {
+                session,
+                sequence,
+                closed,
+            } => {
+                encoded.put(&[RECEIVED]);
+                encoded.put(&session.to_be_bytes());
+                encoded.put(&sequence.to_be_bytes());
+                encoded.put(&[closed.into()]);
+            }
+            Self::Held {
+                session,
+                sequence,
+                codes,
+            } => {
+                encoded.put(&[HELD]);
+                encoded.put(&session.to_be_bytes());
+                encoded.put(&sequence.to_be_bytes());
+                encoded.put(&[codes.len as u8]);
+                for code in &codes.codes[..codes.len] {
+                    encoded.put(&code.to_be_bytes());
+                }
             }
         }
         encoded
     }
 }
 
-/// first byte of the message types a [`ProtoEvent`] may have
-const _: () = assert!((EventType::Hello as u8) < TIMED);
+// the types of events and other messages must not overlap
+const _: () = assert!((EventType::Hello as u8) < 0x80);
 
 #[cfg(test)]
 mod tests {
@@ -230,19 +404,46 @@ mod tests {
     /// every kind of message together with its encoding
     fn golden() -> Vec<(Message, Vec<u8>)> {
         let old_hello = encode(ProtoEvent::Hello { commit: COMMIT });
+        let frame = |event| Frame {
+            session: 1,
+            number: 2,
+            sequence: 3,
+            sent: 0x0405_0607,
+            x: 1.0,
+            y: -2.0,
+            event,
+        };
+        let header = vec![
+            0x81, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 4, 5, 6, 7, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0,
+            0xc0, 0, 0, 0, 0, 0, 0, 0,
+        ];
         vec![
             (motion().into(), encode(motion())),
             (hello(Capabilities::NONE), old_hello.clone()),
             (
-                hello(Capabilities::TIMED),
-                [&old_hello[..], b"LM", &[0, 1]].concat(),
+                hello(Capabilities::SESSIONS),
+                [&old_hello[..], b"LM", &[0, 2]].concat(),
+            ),
+            (Message::Frame(frame(None)), header.clone()),
+            (
+                Message::Frame(frame(Some(ProtoEvent::Enter(crate::Position::Right)))),
+                [&header[..], &[8, 1]].concat(),
             ),
             (
-                Message::Timed {
-                    sent: 0x0102_0304,
-                    event: motion(),
+                Message::Received {
+                    session: 1,
+                    sequence: 0x0203,
+                    closed: true,
                 },
-                [&[0x80, 1, 2, 3, 4][..], &encode(motion())].concat(),
+                vec![0x82, 0, 0, 0, 1, 0, 0, 2, 3, 1],
+            ),
+            (
+                Message::Held {
+                    session: 1,
+                    sequence: 2,
+                    codes: [30, input_event::BTN_LEFT].into_iter().collect(),
+                },
+                vec![0x83, 0, 0, 0, 1, 0, 0, 0, 2, 2, 0, 30, 1, 0x10],
             ),
         ]
     }
@@ -258,12 +459,17 @@ mod tests {
     #[test]
     fn incomplete_messages_are_rejected() {
         for (message, bytes) in golden() {
-            // without its last part this is the old `Hello`
-            let complete = match message {
-                Message::Hello { .. } => 9,
-                _ => bytes.len(),
-            };
-            for len in 0..complete {
+            for len in 0..bytes.len() {
+                let optional = match message {
+                    // without the capabilities
+                    Message::Hello { .. } => len >= 9,
+                    // without the event
+                    Message::Frame(_) => len == 33,
+                    _ => false,
+                };
+                if optional {
+                    continue;
+                }
                 assert!(Message::decode(&bytes[..len]).is_err(), "{message:?} {len}");
             }
         }
@@ -283,6 +489,24 @@ mod tests {
         // something else which was added to `Hello`
         let other = [&[11][..], &COMMIT, &[1, 2, 3, 4]].concat();
         assert_eq!(Message::decode(&other).unwrap(), hello(Capabilities::NONE));
+    }
+
+    #[test]
+    fn codes_are_limited() {
+        let codes: Codes = (1..100).collect();
+        assert!(codes.iter().eq(1..=32));
+        assert!(codes.contains(32) && !codes.contains(33) && !codes.contains(0));
+        let message = Message::Held {
+            session: 1,
+            sequence: 1,
+            codes,
+        };
+        assert_eq!(Message::decode(message.encode().as_ref()).unwrap(), message);
+        // more than that is not valid
+        let mut bytes = message.encode().as_ref().to_vec();
+        bytes[9] = 33;
+        bytes.extend([0, 33]);
+        assert!(Message::decode(&bytes).is_err());
     }
 
     /// v0.12.0 reads into a buffer of this size and ignores the rest of it.

@@ -21,6 +21,7 @@ mod peer_health;
 mod recovery;
 pub mod service;
 mod service_type;
+mod session;
 #[cfg(unix)]
 pub mod signals;
 #[cfg(target_os = "macos")]

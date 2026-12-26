@@ -2,10 +2,9 @@ use crate::client::ClientManager;
 use crate::config::local_commit;
 use crate::crypto;
 use crate::edges::Link;
-use crate::latency;
 use crate::service_type;
 use lan_mouse_ipc::{ClientHandle, DEFAULT_PORT};
-use lan_mouse_proto::{Capabilities, MAX_MESSAGE_SIZE, Message, ProtoEvent};
+use lan_mouse_proto::{Capabilities, Frame, MAX_MESSAGE_SIZE, Message, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use rustls::pki_types::CertificateDer;
 use std::{
@@ -197,7 +196,7 @@ struct Shared {
     next_attempt: Cell<u64>,
     /// clients whose peer did not accept us in the last attempt
     refused: RefCell<HashSet<ClientHandle>>,
-    recv_tx: Sender<(ClientHandle, ProtoEvent)>,
+    recv_tx: Sender<(ClientHandle, Message)>,
 }
 
 impl Shared {
@@ -366,9 +365,11 @@ impl Shared {
                         log::debug!("hello reply to {addr} failed: {e}");
                     }
                 }
-                Ok(Message::Event(event) | Message::Timed { event, .. }) => {
-                    log::trace!("{addr} <==<==<== {event}");
-                    self.recv_tx.send((handle, event)).expect("channel closed")
+                Ok(message) => {
+                    log::trace!("{addr} <==<==<== {message:?}");
+                    self.recv_tx
+                        .send((handle, message))
+                        .expect("channel closed")
                 }
                 // Skip undecodable datagrams without dropping the
                 // connection. Each DTLS recv is one framed message, so
@@ -391,7 +392,7 @@ fn close_in_background(conn: ArcConn) {
 /// [`crate::edges`] for when it is told to.
 pub(crate) struct LanMouseConnection {
     shared: Rc<Shared>,
-    recv_rx: Receiver<(ClientHandle, ProtoEvent)>,
+    recv_rx: Receiver<(ClientHandle, Message)>,
 }
 
 impl LanMouseConnection {
@@ -421,7 +422,7 @@ impl LanMouseConnection {
         }
     }
 
-    pub(crate) async fn recv(&mut self) -> (ClientHandle, ProtoEvent) {
+    pub(crate) async fn recv(&mut self) -> (ClientHandle, Message) {
         self.recv_rx.recv().await.expect("channel closed")
     }
 
@@ -509,11 +510,11 @@ impl LanMouseConnection {
 
     pub(crate) async fn send(
         &self,
-        event: ProtoEvent,
+        message: impl Into<Message>,
         handle: ClientHandle,
     ) -> Result<(), LanMouseConnectionError> {
+        let message = message.into();
         let shared = &self.shared;
-        let capabilities = self.capabilities(handle);
         let (conn, fingerprint) = {
             let peers = shared.peers.borrow();
             let peer = peers
@@ -527,21 +528,22 @@ impl LanMouseConnection {
             return Err(LanMouseConnectionError::Unauthorized(fingerprint));
         }
         // everything else, like releasing keys, does no harm
-        if matches!(event, ProtoEvent::Enter(_)) && !shared.client_manager.alive(handle) {
+        let enters = matches!(
+            message,
+            Message::Event(ProtoEvent::Enter(_))
+                | Message::Frame(Frame {
+                    event: Some(ProtoEvent::Enter(_)),
+                    ..
+                })
+        );
+        if enters && !shared.client_manager.alive(handle) {
             return Err(LanMouseConnectionError::TargetEmulationDisabled);
         }
-        let message = match event {
-            ProtoEvent::Input(_) if capabilities.contains(Capabilities::TIMED) => Message::Timed {
-                sent: latency::clock_micros(),
-                event,
-            },
-            event => event.into(),
-        };
         if let Err(e) = conn.send(message.encode().as_ref()).await {
             shared.disconnect(handle, &conn);
             return Err(e.into());
         }
-        log::trace!("{event} >->->->->- client {handle}");
+        log::trace!("{message:?} >->->->->- client {handle}");
         Ok(())
     }
 }
