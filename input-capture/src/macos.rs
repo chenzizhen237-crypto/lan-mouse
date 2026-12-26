@@ -89,6 +89,12 @@ impl Cursor for MacCursor {
             captures.fetch_sub(1, Ordering::SeqCst);
         }
     }
+
+    fn warp(&self, x: f64, y: f64) {
+        if let Err(e) = CGDisplay::warp_mouse_cursor_position(CGPoint::new(x, y)) {
+            log::warn!("failed to warp mouse cursor: {e}");
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -301,7 +307,8 @@ impl InputCaptureState {
     }
 
     /// remember where the cursor has to stay while captured
-    fn start_capture(&mut self, event: &CGEvent, Crossing { pos, at, .. }: Crossing) {
+    fn start_capture(&mut self, gate: &Gate, event: &CGEvent, crossing: Crossing) {
+        let Crossing { pos, at, .. } = crossing;
         let mut location = event.location();
         let edge_offset = 1.0;
         // move cursor location to display bounds
@@ -312,18 +319,16 @@ impl InputCaptureState {
             Position::Bottom => location.y = at - edge_offset,
         };
         self.enter_position = Some(location);
-        self.reset_cursor();
+        self.reset_cursor(gate);
     }
 
     /// resets the cursor to the position, where the capture started
-    fn reset_cursor(&self) {
+    fn reset_cursor(&self, gate: &Gate) {
         let Some(pos) = self.enter_position else {
             return;
         };
         log::trace!("Resetting cursor position to: {}, {}", pos.x, pos.y);
-        if let Err(e) = CGDisplay::warp_mouse_cursor_position(pos) {
-            log::warn!("failed to warp mouse cursor: {e}");
-        }
+        gate.warp_cursor(pos.x, pos.y);
     }
 }
 
@@ -630,7 +635,7 @@ fn handle_tap_event(
                 y: location.y.floor() as i32,
             });
             if let Some(generation) = gate.grab(slot, now) {
-                state.start_capture(cg_ev, crossing);
+                state.start_capture(gate, cg_ev, crossing);
                 state
                     .producer
                     .send(gate, generation, slot, CaptureEvent::Begin);
@@ -702,7 +707,7 @@ fn handle_tap_event(
                 | CGEventType::OtherMouseDragged
         ) && gate.session().is_some()
         {
-            state.reset_cursor();
+            state.reset_cursor(gate);
         }
     }
 
@@ -1246,13 +1251,95 @@ bitflags! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core_graphics::event::ScrollEventUnit;
+    use crate::gate::Queued;
+    use core_graphics::event::{CGMouseButton, ScrollEventUnit};
 
-    struct NoCursor;
+    /// where it was moved to
+    #[derive(Clone, Default)]
+    struct FakeCursor(Arc<Mutex<Vec<(f64, f64)>>>);
 
-    impl Cursor for NoCursor {
+    impl Cursor for FakeCursor {
         fn hide(&self) {}
         fn show(&self) {}
+        fn warp(&self, x: f64, y: f64) {
+            self.0.lock().unwrap().push((x, y));
+        }
+    }
+
+    fn tap_state(
+        edges: Vec<(Slot, Edge)>,
+        bounds: Bounds,
+    ) -> (InputCaptureState, mpsc::Receiver<Queued>) {
+        let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
+        let state = InputCaptureState {
+            enter_position: None,
+            bounds,
+            edges,
+            // nothing changes
+            edges_rx: std::sync::mpsc::channel().1,
+            modifier_state: Default::default(),
+            held: Default::default(),
+            gesture: Default::default(),
+            producer: Producer::new(tx),
+        };
+        (state, rx)
+    }
+
+    /// Like below, these events only exist in memory.
+    #[test]
+    fn pointer_only_crosses_where_a_device_is() {
+        let cursor = FakeCursor::default();
+        let gate = Gate::new(Box::new(cursor.clone()));
+        // a slow test must not release the capture
+        gate.renew(now_ms() + 60_000);
+        gate.set_open(1, true);
+        // the one below it does not respond
+        let edges = vec![(1, right(0, 400)), (2, right(400, 700))];
+        let bounds = Bounds {
+            xmin: 0.,
+            xmax: 1500.,
+            ymin: 0.,
+            ymax: 1000.,
+        };
+        let (mut state, rx) = tap_state(edges, bounds);
+        let mut consumer = Consumer::new(rx);
+        for (y, dx, keep, begins) in [
+            // beside both of them
+            (800., 5, true, None),
+            // away from it
+            (100., -5, true, None),
+            // only reported
+            (500., 5, true, Some((2, CaptureEvent::Crossed))),
+            (100., 5, false, Some((1, CaptureEvent::Begin))),
+        ] {
+            let source = CGEventSource::new(CGEventSourceStateID::Private).expect("event source");
+            let at = CGPoint::new(1499.5, y);
+            let event =
+                CGEvent::new_mouse_event(source, CGEventType::MouseMoved, at, CGMouseButton::Left)
+                    .expect("mouse event");
+            event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, dx);
+            let result = handle_tap_event(&gate, &mut state, CGEventType::MouseMoved, &event);
+            assert_eq!(matches!(result, CallbackResult::Keep), keep, "{y} {dx}");
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            let item = match gate.poll(&mut cx, &mut consumer) {
+                Poll::Ready(Some(Ok(item))) => Some(item),
+                _ => None,
+            };
+            assert_eq!(item, begins, "{y} {dx}");
+            if begins.is_some() {
+                let crossed = CrossedAt {
+                    pos: Position::Right,
+                    x: 1499,
+                    y: y as i32,
+                };
+                assert_eq!(gate.crossed_at(), crossed);
+            }
+            assert_eq!(gate.session().is_some(), !keep);
+        }
+        // it is kept at the edge
+        assert_eq!(*cursor.0.lock().unwrap(), [(1499., 100.)]);
+        // it would leave its gesture to the other test
+        std::mem::forget(state);
     }
 
     /// Calls the callback with events which only exist in memory. There is no tap, so
@@ -1261,23 +1348,12 @@ mod tests {
     fn scroll_events_go_where_their_gesture_began() {
         const LOCAL: bool = false;
         const CAPTURED: bool = true;
-        let gate = Gate::new(Box::new(NoCursor));
+        let gate = Gate::new(Box::new(FakeCursor::default()));
         // a slow test must not release the capture
         gate.renew(now_ms() + 60_000);
         gate.set_open(0, true);
-        let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
+        let (mut state, rx) = tap_state(vec![], Bounds::default());
         let mut consumer = Consumer::new(rx);
-        let (_edges_tx, edges_rx) = std::sync::mpsc::channel();
-        let mut state = InputCaptureState {
-            enter_position: None,
-            bounds: Bounds::default(),
-            edges: vec![],
-            edges_rx,
-            modifier_state: Default::default(),
-            held: Default::default(),
-            gesture: Default::default(),
-            producer: Producer::new(tx),
-        };
         // phase of the fingers and of the momentum, whether there is a capture,
         // whether the local system sees it, and what the peer gets
         for (phase, momentum, capture, keep, sent) in [
@@ -1323,7 +1399,7 @@ mod tests {
             assert_eq!(received, Vec::from_iter(sent), "{step:?}");
         }
 
-        // the next tap takes over what is left. Nothing else in the tests has a state.
+        // the next tap takes over what is left. No other test drops a state.
         let disabled =
             CGEvent::new(CGEventSource::new(CGEventSourceStateID::Private).expect("event source"))
                 .expect("event");

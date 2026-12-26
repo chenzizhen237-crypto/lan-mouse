@@ -14,7 +14,7 @@ use gpui_kit::*;
 use lan_mouse_ipc::{
     ClientConfig, ClientHandle, ClientState, DEFAULT_PORT, DEFAULT_RELEASE_BIND, FrontendEvent,
     FrontendRequest, Position, Status,
-    layout::{self, ASSUMED_SIZE, Block, Point, Rect},
+    layout::{self, Block, Point, Rect},
 };
 
 use crate::{
@@ -87,9 +87,42 @@ pub fn run(args: Args) {
                 prepare(&args.screen, &mut this.model);
                 cx.notify();
             });
+            if args.screen == "drag" {
+                hold_studio(cx).await;
+            }
         })
         .detach();
     });
+}
+
+/// Holds a device in the air. These events only exist in this window, the cursor of the
+/// user stays where it is.
+async fn hold_studio(cx: &mut AsyncApp) {
+    let position = |step: f32| point(px(440. - 35. * step), px(290. - 28. * step));
+    for step in 0..=4 {
+        // there has to be a frame with what was changed by the last one
+        let shown = Duration::from_millis(250);
+        cx.background_executor().timer(shown).await;
+        let position = position(step as f32);
+        let event = match step {
+            0 => PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                click_count: 1,
+                ..Default::default()
+            }),
+            _ => PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: Some(MouseButton::Left),
+                ..Default::default()
+            }),
+        };
+        cx.update(|cx| {
+            if let Some(window) = cx.windows().first() {
+                let _ = window.update(cx, |_, window, cx| window.dispatch_event(event, cx));
+            }
+        });
+    }
 }
 
 /// Puts the model into the state of a screen. This includes facts that the
@@ -246,6 +279,7 @@ impl Fake {
             if let Some((config, state)) = client {
                 config.place = Some(Point { x, y });
                 state.displays = displays.to_vec();
+                state.room = layout::bounds(displays).map(|all| all.size());
             }
         };
         const LAPTOP: Rect = Rect::new(0, 0, 1512, 982);
@@ -317,26 +351,19 @@ impl Fake {
 
     /// Puts a device at the nearest place that is free, like the service.
     fn place(&mut self, handle: ClientHandle, wish: Point) -> Vec<FrontendEvent> {
-        let size = |state: &ClientState| {
-            layout::bounds(&state.displays).map_or(ASSUMED_SIZE, |bounds| bounds.size())
-        };
-        let blocks = self.clients.values().map(|(config, state)| Block {
-            size: size(state),
-            place: config.place,
-            side: config.pos,
-        });
-        let blocks: Vec<_> = blocks.collect();
-        let places = layout::arrange(&self.displays, &blocks);
-        let others = self.clients.keys().zip(places);
-        let others: Vec<_> = others
-            .filter_map(|(&h, place)| (h != handle).then_some(place))
-            .collect();
-        let displays = self.displays.clone();
-        self.update(handle, |config, state| {
-            let place = layout::settle(&displays, &others, size(state), wish, None);
-            config.place = Some(place.origin());
-            config.pos = layout::side_of(&displays, &place);
-        })
+        let blocks = self.clients.values().map(|(c, s)| Block::of(c, s));
+        let mut blocks: Vec<_> = blocks.collect();
+        let i = self.clients.keys().position(|&h| h == handle);
+        let put = i.and_then(|i| layout::put(&self.displays, &mut blocks, i, wish));
+        if put.is_none() {
+            return vec![FrontendEvent::NoSuchClient(handle)];
+        }
+        for ((config, state), block) in self.clients.values_mut().zip(&blocks) {
+            state.room = Some(block.room);
+            config.place = block.place;
+            config.pos = block.side;
+        }
+        vec![FrontendEvent::Enumerate(self.clients())]
     }
 
     fn update(

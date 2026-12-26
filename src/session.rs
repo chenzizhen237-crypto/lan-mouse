@@ -458,6 +458,11 @@ impl Inbox {
         (closed(session, sequence), ended)
     }
 
+    /// the latest one
+    pub(crate) fn session(&self) -> u32 {
+        self.session
+    }
+
     /// Whether there has been a session.
     pub(crate) fn used(&self) -> bool {
         self.session > 0

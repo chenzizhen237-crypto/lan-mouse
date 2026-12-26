@@ -12,7 +12,7 @@
 use input_capture::{Barrier, Edge};
 use lan_mouse_ipc::{
     ClientConfig, ClientHandle, ClientState, Position,
-    layout::{self, ASSUMED_SIZE, Block, Link, MAX_DISPLAYS, Point, Rect, Stretch},
+    layout::{self, Block, Link, MAX_DISPLAYS, Point, Rect, Stretch},
 };
 use lan_mouse_proto::{DisplayBounds, List};
 
@@ -69,47 +69,95 @@ pub(crate) fn from_proto(displays: &[DisplayBounds]) -> Option<Vec<Rect>> {
     (displays.is_empty() || layout::valid_displays(&displays)).then_some(displays)
 }
 
-fn block(config: &ClientConfig, state: &ClientState) -> Block {
-    Block {
-        size: layout::bounds(&state.displays).map_or(ASSUMED_SIZE, |bounds| bounds.size()),
-        place: config.place,
-        side: config.pos,
-    }
-}
-
 type Client = (ClientHandle, ClientConfig, ClientState);
 
-/// Where all clients are, in the same order.
-pub(crate) fn arrange(ours: &[Rect], clients: &[Client]) -> Vec<Rect> {
-    let blocks: Vec<_> = clients.iter().map(|(_, c, s)| block(c, s)).collect();
-    layout::arrange(ours, &blocks)
+fn blocks(clients: &[Client]) -> Vec<Block> {
+    clients.iter().map(|(_, c, s)| Block::of(c, s)).collect()
 }
 
-/// Where a client ends up when the user puts it here, and on which side that is.
+/// More space for the clients whose displays need it, as far as nothing else is there.
+pub(crate) fn grow(ours: &[Rect], clients: &mut [Client]) -> Vec<(ClientHandle, (i32, i32))> {
+    let mut grown = vec![];
+    for i in 0..clients.len() {
+        if let Some(room) = layout::grown(ours, &blocks(clients), i) {
+            clients[i].2.room = Some(room);
+            grown.push((clients[i].0, room));
+        }
+    }
+    grown
+}
+
+/// what changes when the user puts a client somewhere
+#[derive(Debug, PartialEq)]
+pub(crate) struct Put {
+    pub(crate) place: Point,
+    pub(crate) pos: Position,
+    /// the space of all clients
+    pub(crate) rooms: Vec<(ClientHandle, (i32, i32))>,
+}
+
+/// Where a client ends up when the user puts it here.
 pub(crate) fn put(
     ours: &[Rect],
     clients: &[Client],
     handle: ClientHandle,
     place: Point,
-) -> Option<(Point, Position)> {
-    let placed = arrange(ours, clients);
-    let others = clients
-        .iter()
-        .zip(&placed)
-        .filter(|((h, ..), _)| *h != handle);
-    let others: Vec<_> = others.map(|(_, rect)| *rect).collect();
-    let (_, config, state) = clients.iter().find(|(h, ..)| *h == handle)?;
-    let rect = layout::settle(ours, &others, block(config, state).size, place, None);
-    Some((rect.origin(), layout::side_of(ours, &rect)))
+) -> Option<Put> {
+    let i = clients.iter().position(|(h, ..)| *h == handle)?;
+    let mut blocks = blocks(clients);
+    let rect = layout::put(ours, &mut blocks, i, place)?;
+    let rooms = clients.iter().zip(&blocks);
+    Some(Put {
+        place: rect.origin(),
+        pos: blocks[i].side,
+        rooms: rooms.map(|((h, ..), block)| (*h, block.room)).collect(),
+    })
+}
+
+/// a device which is connected to this one
+pub(crate) struct Peer<'a> {
+    /// of the capture which leads back to it
+    pub(crate) handle: ClientHandle,
+    /// the client we would enter it as
+    pub(crate) client: Option<ClientHandle>,
+    /// it controls this device
+    pub(crate) entered: bool,
+    /// see [`way_back`]
+    pub(crate) way_back: &'a [Side],
+    pub(crate) pos: Position,
+}
+
+/// What each capture has to know, for the clients which are on and for all peers.
+pub(crate) fn routes(
+    ours: &[Rect],
+    clients: &[Client],
+    peers: &[Peer],
+) -> Vec<(ClientHandle, Route)> {
+    let placed = layout::arrange(ours, &blocks(clients));
+    let outgoing = clients.iter().zip(&placed);
+    let outgoing = outgoing.filter(|((_, _, state), _)| state.active);
+    let outgoing = outgoing.map(|((handle, config, state), placed)| {
+        // The way back to whoever controls this device does not depend on where we
+        // would enter it.
+        let controls = |peer: &Peer| peer.entered && peer.client == Some(*handle);
+        let route = match peers.iter().any(controls) {
+            true => Route::default(),
+            false => route(ours, config, state, placed),
+        };
+        (*handle, route)
+    });
+    let incoming = peers.iter().map(|peer| {
+        let route = match peer.entered {
+            true => way_back(ours, peer.way_back, peer.pos),
+            false => Route::default(),
+        };
+        (peer.handle, route)
+    });
+    outgoing.chain(incoming).collect()
 }
 
 /// `placed` is where the displays of the client are.
-pub(crate) fn route(
-    ours: &[Rect],
-    config: &ClientConfig,
-    state: &ClientState,
-    placed: &Rect,
-) -> Route {
+fn route(ours: &[Rect], config: &ClientConfig, state: &ClientState, placed: &Rect) -> Route {
     let side = Some(config.pos);
     if ours.is_empty() {
         return Route {
@@ -126,10 +174,12 @@ pub(crate) fn route(
         displays => (true, displays),
     };
     let link = Link::placed(ours, theirs, placed);
-    // Even without a place of its own, a client is found where the frontend shows it if
-    // there are others on that side.
-    let barriers = barriers(link.stretches());
     let whole = config.place.is_none();
+    // Even without a place of its own, a client is found where the frontend shows it if
+    // there are others on that side. If there is no space, it may be shown elsewhere,
+    // but nothing leads there: the user has only chosen this side.
+    let stretches = link.stretches().iter();
+    let barriers = barriers(stretches.filter(|s| !whole || s.side == config.pos));
     let link = match whole {
         true => Link::whole(ours, theirs, config.pos),
         false => link,
@@ -147,8 +197,8 @@ pub(crate) fn route(
 
 /// The way back to a device which controls this one. `way_back` is empty if it did not
 /// tell, then `side` is where it has entered.
-pub(crate) fn way_back(ours: &[Rect], way_back: &[Side], side: Position) -> Route {
-    let barriers = barriers(&layout::find_way_back(ours, way_back));
+fn way_back(ours: &[Rect], way_back: &[Side], side: Position) -> Route {
+    let barriers = barriers(layout::find_way_back(ours, way_back).iter());
     Route {
         edge: Edge {
             whole: barriers.is_empty().then(|| to_capture_pos(side)),
@@ -159,14 +209,14 @@ pub(crate) fn way_back(ours: &[Rect], way_back: &[Side], side: Position) -> Rout
     }
 }
 
-fn barriers(stretches: &[Stretch]) -> Vec<Barrier> {
+fn barriers<'a>(stretches: impl Iterator<Item = &'a Stretch>) -> Vec<Barrier> {
     let barrier = |stretch: &Stretch| Barrier {
         pos: to_capture_pos(stretch.side),
         at: stretch.at,
         from: stretch.from,
         to: stretch.to,
     };
-    stretches.iter().map(barrier).collect()
+    stretches.map(barrier).collect()
 }
 
 #[cfg(test)]
@@ -190,17 +240,15 @@ mod tests {
         let state = ClientState {
             active: true,
             displays: displays.to_vec(),
+            room: layout::bounds(displays).map(|all| all.size()),
             ..Default::default()
         };
         (handle, config, state)
     }
 
     fn routes(clients: &[Client]) -> Vec<Route> {
-        let placed = arrange(&[LAPTOP], clients);
-        let routes = clients.iter().zip(&placed);
-        routes
-            .map(|((_, config, state), placed)| route(&[LAPTOP], config, state, placed))
-            .collect()
+        let routes = super::routes(&[LAPTOP], clients, &[]);
+        routes.into_iter().map(|(_, route)| route).collect()
     }
 
     const RIGHT: Barrier = Barrier {
@@ -252,7 +300,11 @@ mod tests {
             ),
             client(5, Position::Left, None, &[Rect::new(0, 0, 600, 400)]),
         ];
-        let put = |handle, x, y| put(&[LAPTOP], &clients, handle, Point { x, y });
+        let put = |handle, x, y| {
+            let put = put(&[LAPTOP], &clients, handle, Point { x, y })?;
+            assert_eq!(put.rooms, [(3, (600, 400)), (5, (600, 400))]);
+            Some((put.place, put.pos))
+        };
         // right below
         let below = Point { x: 1500, y: 400 };
         assert_eq!(put(5, 1510, 380), Some((below, Position::Right)));
@@ -260,6 +312,126 @@ mod tests {
         let moved = Point { x: 1500, y: 90 };
         assert_eq!(put(3, 1520, 90), Some((moved, Position::Right)));
         assert_eq!(put(4, 0, 0), None);
+    }
+
+    #[test]
+    fn config_of_an_older_version_only_leads_to_its_side() {
+        // a side and a size at which there is no room for a second one
+        let laptop = Rect::new(0, 0, 1512, 982);
+        let on = |handle, pos| client(handle, pos, None, &[]);
+        let off = |handle, pos| {
+            let mut client = on(handle, pos);
+            client.2.active = false;
+            client
+        };
+        for pos in [
+            Position::Left,
+            Position::Right,
+            Position::Top,
+            Position::Bottom,
+        ] {
+            let alone = super::routes(&[laptop], &[on(1, pos)], &[]);
+            for clients in [
+                vec![off(0, pos), on(1, pos)],
+                vec![on(1, pos), off(2, pos)],
+                vec![off(0, pos), on(1, pos), on(2, pos), on(3, pos)],
+            ] {
+                let routes = super::routes(&[laptop], &clients, &[]);
+                assert_eq!(routes[0], alone[0]);
+                let on = clients.iter().filter(|(.., state)| state.active);
+                assert_eq!(routes.len(), on.count());
+                for (_, route) in routes {
+                    let pos = to_capture_pos(pos);
+                    assert_eq!(route.edge.whole, Some(pos));
+                    assert!(route.edge.barriers.iter().all(|b| b.pos == pos));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn inactive_client_is_never_in_the_way() {
+        let place = |y| Some(Point { x: 1500, y });
+        let active = client(1, Position::Right, place(300), &[PEER]);
+        let alone = routes(std::slice::from_ref(&active));
+        assert_eq!(alone[0].edge.barriers, [RIGHT]);
+        for place in [None, place(300), place(0), place(-900)] {
+            let mut inactive = client(0, Position::Right, place, &[PEER]);
+            inactive.2.active = false;
+            assert_eq!(routes(&[inactive, active.clone()]), alone, "{place:?}");
+        }
+    }
+
+    #[test]
+    fn device_which_reports_another_size_never_moves_others() {
+        let place = |y| Some(Point { x: 1500, y });
+        let small = Rect::new(0, 0, 600, 300);
+        let clients = [
+            client(0, Position::Right, place(0), &[small]),
+            client(1, Position::Right, place(300), &[small]),
+            client(2, Position::Right, place(700), &[small]),
+            client(3, Position::Right, None, &[small]),
+        ];
+        let before = routes(&clients);
+        let sizes = [(600, 300), (700, 310), (600, 390), (5000, 5000), (1, 1)];
+        for i in 0..clients.len() {
+            let mut clients = clients.clone();
+            for (width, height) in sizes {
+                clients[i].2.displays = vec![Rect::new(-9, 7, width, height)];
+                grow(&[LAPTOP], &mut clients);
+                let after = routes(&clients);
+                for j in (0..clients.len()).filter(|&j| j != i) {
+                    assert_eq!(after[j], before[j], "{i} {j} {width}x{height}");
+                }
+                for barrier in &after[i].edge.barriers {
+                    assert_eq!(barrier.pos, input_capture::Position::Right);
+                }
+            }
+        }
+        // but if there is space, it is used
+        let mut clients = clients;
+        clients[1].2.displays = vec![Rect::new(0, 0, 900, 390)];
+        assert_eq!(grow(&[LAPTOP], &mut clients), [(1, (900, 390))]);
+        let barrier = &routes(&clients)[1].edge.barriers[0];
+        assert_eq!((barrier.from, barrier.to), (300, 690));
+    }
+
+    #[test]
+    fn device_in_control_only_has_its_way_back() {
+        let clients = [
+            client(0, Position::Right, None, &[PEER]),
+            client(1, Position::Left, None, &[PEER]),
+        ];
+        let sides = [(Position::Right, 300, 1000)];
+        let routes = |entered| {
+            let peer = |handle, client, entered| Peer {
+                handle,
+                client,
+                entered,
+                way_back: &sides,
+                pos: Position::Right,
+            };
+            // the second one is not a client of this device
+            let peers = [peer(10, Some(1), entered), peer(11, None, false)];
+            super::routes(&[LAPTOP], &clients, &peers)
+        };
+        let route = |clients: &[Client]| self::routes(clients).remove(0);
+        let [right, left] = [route(&clients[..1]), route(&clients[1..])];
+        let nothing = Route::default;
+        let expected = [
+            (0, right.clone()),
+            (1, left),
+            (10, nothing()),
+            (11, nothing()),
+        ];
+        assert_eq!(routes(false), expected);
+        // the other client is still reached
+        let back = super::way_back(&[LAPTOP], &sides, Position::Right);
+        assert_eq!(back.edge.barriers, [RIGHT]);
+        assert_eq!(
+            routes(true),
+            [(0, right), (1, nothing()), (10, back), (11, nothing())]
+        );
     }
 
     #[test]
@@ -288,5 +460,14 @@ mod tests {
             ..empty
         };
         assert_eq!(from_proto(&[far]), None);
+        // each of them is fine, but not both together
+        let size = DisplayBounds {
+            width: 100,
+            height: 100,
+            ..empty
+        };
+        let far = DisplayBounds { x: 150_000, ..size };
+        assert!(from_proto(&[far]).is_some() && from_proto(&[size]).is_some());
+        assert_eq!(from_proto(&[size, far]), None);
     }
 }

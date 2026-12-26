@@ -109,11 +109,12 @@ fn golden() -> Vec<(ProtoEvent, Vec<u8>)> {
         ),
         (
             ProtoEvent::LeaveAt {
+                session: 0x0506_0708,
                 pos: Position::Left,
                 x: -1,
                 y: 5,
             },
-            vec![14, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 5],
+            vec![14, 5, 6, 7, 8, 0, 0xff, 0xff, 0xff, 0xff, 0, 0, 0, 5],
         ),
     ]
 }
@@ -282,7 +283,8 @@ fn scroll_phases_match_wire_format() {
 #[test]
 fn rejects_unknown_event_type() {
     assert!(matches!(
-        decode(&[13]),
+        // the first one which is not used
+        decode(&[15]),
         Err(ProtocolError::InvalidEventId(_))
     ));
     assert!(matches!(

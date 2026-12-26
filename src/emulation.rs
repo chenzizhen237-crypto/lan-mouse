@@ -97,8 +97,10 @@ pub(crate) enum EmulationEvent {
     EmulationDisabled,
     /// emulation was enabled
     EmulationEnabled,
-    /// capture should be released
-    ReleaseNotify,
+    /// The capture should be released. The cursor is `at` this place then.
+    ReleaseNotify {
+        at: Option<(i32, i32)>,
+    },
     /// peer sent us a Hello with its build commit hash. Used to
     /// populate `client_manager.peer_commit` from the listen side
     /// too — without this, peer-version visibility silently fails
@@ -206,9 +208,9 @@ struct Connection {
     left: Option<Instant>,
     superseded: Superseded,
     capabilities: Capabilities,
-    /// The peer has entered at a place, so it also wants to know where the cursor
-    /// leaves.
-    placed: bool,
+    /// The session in which the peer has entered at a place, so it also wants to know
+    /// where the cursor leaves.
+    placed: Option<u32>,
     /// The last [`Message::WayBack`]. It arrives before the session begins.
     way_back: Option<(u32, List<Stretch>)>,
     last_input: Option<Instant>,
@@ -243,7 +245,7 @@ impl Connection {
             left: None,
             superseded: Superseded::No,
             capabilities: Capabilities::NONE,
-            placed: false,
+            placed: None,
             way_back: None,
             last_input: None,
             controls: false,
@@ -399,10 +401,10 @@ impl ListenTask {
         // the pointer has arrived, it must not go on from here
         self.emulation_proxy.flush(addr);
         let connection = self.connections.get(&addr);
-        let leave = match at.filter(|_| connection.is_some_and(|c| c.placed)) {
-            Some(CrossedAt { pos, x, y }) => {
+        let leave = match at.zip(connection.and_then(|c| c.placed)) {
+            Some((CrossedAt { pos, x, y }, session)) => {
                 let pos = to_proto_pos(pos);
-                ProtoEvent::LeaveAt { pos, x, y }
+                ProtoEvent::LeaveAt { session, pos, x, y }
             }
             None => ProtoEvent::Leave(0),
         };
@@ -585,7 +587,7 @@ impl ListenTask {
                     return;
                 }
                 connection.way_back = Some((session, stretches));
-                if connection.placed && known != connection.way_back {
+                if connection.placed.is_some() && known != connection.way_back {
                     self.tell_way_back(addr);
                 }
             }
@@ -617,14 +619,18 @@ impl ListenTask {
                     return;
                 };
                 connection.controls = true;
-                connection.placed = matches!(event, ProtoEvent::EnterAt { .. });
+                let at = match event {
+                    ProtoEvent::EnterAt { x, y, .. } => Some((x, y)),
+                    _ => None,
+                };
+                connection.placed = at.map(|_| connection.inbox.session());
                 log::info!("releasing capture: {addr} entered this device");
                 self.emulation_proxy.flush(addr);
-                if let ProtoEvent::EnterAt { x, y, .. } = event {
+                if let Some((x, y)) = at {
                     self.emulation_proxy.place(x, y);
                 }
                 self.event_tx
-                    .send(EmulationEvent::ReleaseNotify)
+                    .send(EmulationEvent::ReleaseNotify { at })
                     .expect("channel closed");
                 self.event_tx
                     .send(EmulationEvent::Entered {
@@ -633,7 +639,7 @@ impl ListenTask {
                         fingerprint: connection.fingerprint.clone(),
                     })
                     .expect("channel closed");
-                if connection.placed {
+                if connection.placed.is_some() {
                     self.tell_way_back(addr);
                 }
             }
@@ -1446,6 +1452,7 @@ mod tests {
             let addr = test.addrs[0];
             test.task.release(addr, Some(crossed), now).await;
             let leave = ProtoEvent::LeaveAt {
+                session: 1,
                 pos: Position::Left,
                 x: 0,
                 y: 60,

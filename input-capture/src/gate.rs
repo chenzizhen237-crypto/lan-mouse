@@ -44,6 +44,8 @@ pub(crate) trait Cursor: Send + Sync {
     fn hide(&self);
     /// make the cursor visible and movable again
     fn show(&self);
+    /// move the cursor
+    fn warp(&self, x: f64, y: f64);
 }
 
 /// why the interception stopped working for good
@@ -213,6 +215,11 @@ impl Gate {
 
     pub(crate) fn session(&self) -> Option<(u64, Slot)> {
         decode(self.session.load(SeqCst))
+    }
+
+    #[cfg(target_os = "macos")]
+    pub(crate) fn warp_cursor(&self, x: f64, y: f64) {
+        self.cursor.warp(x, y);
     }
 
     /// Release the capture without the consumer having asked for it. The
@@ -687,6 +694,7 @@ mod tests {
         fn show(&self) {
             self.0.fetch_sub(1, SeqCst);
         }
+        fn warp(&self, _: f64, _: f64) {}
     }
 
     impl FakeCursor {

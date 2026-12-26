@@ -256,6 +256,55 @@ fn arrow_keys_move_a_device_without_waiting_for_the_service() {
 }
 
 #[test]
+fn late_answers_do_not_move_a_device_back() {
+    let mut test = Test::arranged();
+    let answer = |test: &mut Test, y| {
+        let device = &test.model.devices[&0];
+        let (mut config, state) = (device.config.clone(), device.state.clone());
+        (config.place, config.pos) = (Some(Point { x: 1500, y }), Right);
+        test.state(0, (config, state));
+        test.model.arrangement()[&0].y
+    };
+    test.model.nudge_device(0, Bottom);
+    test.model.nudge_device(0, Bottom);
+    // something else has changed before, then the answer to the first one
+    for y in [0, 40] {
+        assert_eq!(answer(&mut test, y), 80);
+    }
+    let expected = Req::UpdatePlace(0, Point { x: 1500, y: 120 });
+    assert_eq!(requests(test.model.nudge_device(0, Bottom)), [expected]);
+    assert_eq!(answer(&mut test, 80), 120);
+    assert_eq!(answer(&mut test, 120), 120);
+    // from now on, others can move it as well, and the service may know better
+    assert_eq!(answer(&mut test, 300), 300);
+    test.model.nudge_device(0, Bottom);
+    assert_eq!(answer(&mut test, 500), 500);
+    // there is no answer
+    test.model.nudge_device(0, Bottom);
+    let y = |test: &Test| test.model.arrangement()[&0].y;
+    test.model.tick(test.now);
+    assert_eq!(y(&test), 540);
+    test.model.tick(test.now + ANSWER_TIME);
+    assert_eq!(y(&test), 500);
+}
+
+#[test]
+fn device_which_is_off_is_not_in_the_way() {
+    let mut test = Test::arranged();
+    let before = test.model.arrangement()[&1];
+    let (mut config, mut state) = client("off", "10.0.0.7", Left);
+    config.place = Some(Point { x: -1500, y: 10 });
+    state.active = false;
+    // this comes before the other one
+    let device = test.model.devices.remove(&0).unwrap();
+    test.model.devices.insert(2, device);
+    test.apply(FrontendEvent::Created(0, config, state));
+    let places = test.model.arrangement();
+    assert_eq!(places[&1], before);
+    assert!(!places[&0].overlaps(&before));
+}
+
+#[test]
 fn nothing_is_moved_without_the_service() {
     let mut test = Test::arranged();
     test.model.service_lost(test.now);

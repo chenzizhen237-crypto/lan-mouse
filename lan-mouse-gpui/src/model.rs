@@ -87,7 +87,22 @@ pub struct Device {
     /// The connection was there in the previous update already. Whether the
     /// peer accepts input is only known shortly after connecting.
     settled: bool,
+    moving: Option<Moving>,
 }
+
+/// The user has moved a device, but the service has not answered to all of it yet.
+#[derive(Clone, Debug)]
+struct Moving {
+    /// what was requested, the oldest first
+    requested: VecDeque<Point>,
+    /// what the service has last said
+    told: (Option<Point>, Position),
+    /// since when nothing is requested anymore, as far as `tick` knows
+    since: Option<Instant>,
+}
+
+/// after this, what the service has last said counts
+const ANSWER_TIME: Duration = Duration::from_secs(2);
 
 impl Device {
     pub fn new(config: ClientConfig, state: ClientState) -> Self {
@@ -97,15 +112,68 @@ impl Device {
             failure: None,
             extra: Default::default(),
             settled: false,
+            moving: None,
         }
     }
 
-    fn update(&mut self, config: ClientConfig, state: ClientState) {
+    fn update(&mut self, mut config: ClientConfig, state: ClientState) {
         self.settled = self.connected() && state.active_addr == self.state.active_addr;
+        if self.is_older(&config) {
+            config.place = self.config.place;
+            config.pos = self.config.pos;
+        } else {
+            self.moving = None;
+        }
         self.config = config;
         self.state = state;
         if self.connected() {
             self.failure = None;
+        }
+    }
+
+    /// Whether the service had not seen the last request yet when it sent this.
+    fn is_older(&mut self, config: &ClientConfig) -> bool {
+        let Some(moving) = &mut self.moving else {
+            return false;
+        };
+        let answered = moving
+            .requested
+            .iter()
+            .position(|place| Some(*place) == config.place);
+        let older = match answered {
+            Some(i) => {
+                moving.requested.drain(..=i);
+                !moving.requested.is_empty()
+            }
+            // Something else has changed. If it is another place, the service knows
+            // better.
+            None => moving.told.0 == config.place,
+        };
+        moving.told = (config.place, config.pos);
+        older
+    }
+
+    fn move_to(&mut self, place: Point, pos: Position) {
+        let told = (self.config.place, self.config.pos);
+        let moving = self.moving.get_or_insert_with(|| Moving {
+            requested: Default::default(),
+            told,
+            since: None,
+        });
+        moving.requested.push_back(place);
+        moving.since = None;
+        self.config.place = Some(place);
+        self.config.pos = pos;
+    }
+
+    fn tick(&mut self, now: Instant) {
+        let Some(moving) = &mut self.moving else {
+            return;
+        };
+        let since = *moving.since.get_or_insert(now);
+        if now.saturating_duration_since(since) >= ANSWER_TIME {
+            (self.config.place, self.config.pos) = moving.told;
+            self.moving = None;
         }
     }
 
@@ -419,6 +487,9 @@ impl Model {
 
     /// To be called from time to time.
     pub fn tick(&mut self, now: Instant) {
+        for device in self.devices.values_mut() {
+            device.tick(now);
+        }
         match self.service {
             Service::Connecting(since) if now.saturating_duration_since(since) >= RESTART_TIME => {
                 self.service_stopped(Stop::Gone, now);
@@ -817,14 +888,17 @@ impl Model {
         &self,
         side: impl Fn(ClientHandle, &Device) -> Position,
     ) -> BTreeMap<ClientHandle, Rect> {
-        let blocks = self.devices.iter().map(|(&handle, device)| Block {
-            size: layout::bounds(&device.state.displays).map_or(ASSUMED_SIZE, |b| b.size()),
-            place: device.config.place,
-            side: side(handle, device),
-        });
-        let blocks: Vec<_> = blocks.collect();
+        let mut blocks = self.blocks();
+        for (block, (&handle, device)) in blocks.iter_mut().zip(&self.devices) {
+            block.side = side(handle, device);
+        }
         let places = layout::arrange(&self.screens(), &blocks);
         self.devices.keys().copied().zip(places).collect()
+    }
+
+    fn blocks(&self) -> Vec<Block> {
+        let devices = self.devices.values();
+        devices.map(|d| Block::of(&d.config, &d.state)).collect()
     }
 
     pub fn side(&self, place: &Rect) -> Position {
@@ -844,7 +918,9 @@ impl Model {
     /// aligned with something else.
     pub fn landing(&self, handle: ClientHandle, wish: Point, pull: i32) -> Option<Rect> {
         let mut others = self.arrangement();
-        let size = others.remove(&handle)?.size();
+        others.remove(&handle)?;
+        let device = &self.devices[&handle];
+        let size = Block::of(&device.config, &device.state).size;
         if self.displays.is_empty() {
             let side = self.side(&layout::snap(&self.screens(), &[], size, wish, 0));
             let moved = self.sides_after(handle, side);
@@ -867,12 +943,18 @@ impl Model {
         if self.service != Service::Connected || self.arrangement().get(&handle) == Some(&place) {
             return vec![];
         }
-        let Some(device) = self.devices.get_mut(&handle) else {
+        let Some(i) = self.devices.keys().position(|&h| h == handle) else {
             return vec![];
         };
         // do not wait for the answer, so that it does not jump back until then
-        device.config.place = Some(place.origin());
-        device.config.pos = pos;
+        let mut blocks = self.blocks();
+        layout::put(&self.displays, &mut blocks, i, place.origin());
+        for (device, block) in self.devices.values_mut().zip(blocks) {
+            device.state.room = Some(block.room);
+        }
+        if let Some(device) = self.devices.get_mut(&handle) {
+            device.move_to(place.origin(), pos);
+        }
         let request = FrontendRequest::UpdatePlace(handle, place.origin());
         vec![Effect::Request(request)]
     }

@@ -11,6 +11,12 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+    mpsc,
+};
+use std::thread::{self, JoinHandle};
 use std::{collections::HashSet, io};
 use thiserror::Error;
 use toml;
@@ -19,7 +25,7 @@ use toml_edit::{self, DocumentMut};
 use lan_mouse_cli::CliArgs;
 use lan_mouse_ipc::{
     DEFAULT_PORT, Position,
-    layout::{Point, Rect, valid_displays, valid_point},
+    layout::{Point, Rect, valid_displays, valid_point, valid_size},
 };
 
 use input_event::scancode::{
@@ -89,6 +95,8 @@ struct TomlClient {
     place: Option<Point>,
     /// The displays of the client when it was last connected
     displays: Option<Vec<Rect>>,
+    /// width and height, see [`lan_mouse_ipc::ClientState::room`]
+    room: Option<(i32, i32)>,
 }
 
 impl ConfigToml {
@@ -280,6 +288,88 @@ pub struct Config {
     watcher: notify::RecommendedWatcher,
     /// channel for filesystem events
     watch_rx: tokio::sync::mpsc::Receiver<Result<notify::Event, notify::Error>>,
+    writer: Option<Writer>,
+}
+
+/// Writes the config on a thread of its own, because that may take a while and input
+/// must not wait for it. Dropping it waits until everything is written.
+#[derive(Debug)]
+struct Writer {
+    tx: Option<mpsc::Sender<String>>,
+    /// how many are not written yet
+    pending: Arc<AtomicUsize>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Writer {
+    fn new(path: PathBuf) -> Self {
+        let (tx, rx) = mpsc::channel::<String>();
+        let pending = Arc::new(AtomicUsize::new(0));
+        let left = pending.clone();
+        let thread = thread::spawn(move || {
+            while let Ok(mut content) = rx.recv() {
+                let mut count = 1;
+                // only the last one matters
+                for newer in rx.try_iter() {
+                    content = newer;
+                    count += 1;
+                }
+                if let Err(e) = replace(&path, &content) {
+                    log::warn!("failed to write config: {e}");
+                }
+                left.fetch_sub(count, Ordering::SeqCst);
+            }
+        });
+        Self {
+            tx: Some(tx),
+            pending,
+            thread: Some(thread),
+        }
+    }
+
+    fn write(&self, content: String) {
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        // the thread only ends when this is dropped
+        let _ = self.tx.as_ref().map(|tx| tx.send(content));
+    }
+
+    fn is_busy(&self) -> bool {
+        self.pending.load(Ordering::SeqCst) > 0
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.tx.take();
+        if self.thread.take().is_some_and(|t| t.join().is_err()) {
+            log::error!("failed to write config: the thread panicked");
+        }
+    }
+}
+
+/// Replaces the file at once, so that a crash leaves either the old or the new one.
+fn replace(path: &Path, content: &str) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    // a link stays one
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut new = path.clone().into_os_string();
+    new.push(".new");
+    let written = (|| {
+        let mut file = File::create(&new)?;
+        if let Ok(old) = fs::metadata(&path) {
+            file.set_permissions(old.permissions())?;
+        }
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&new, &path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&new);
+    }
+    written
 }
 
 pub struct ConfigClient {
@@ -293,6 +383,7 @@ pub struct ConfigClient {
     pub place: Option<Point>,
     /// empty if they are not known
     pub displays: Vec<Rect>,
+    pub room: Option<(i32, i32)>,
 }
 
 impl From<TomlClient> for ConfigClient {
@@ -317,6 +408,7 @@ impl From<TomlClient> for ConfigClient {
                 .displays
                 .filter(|displays| valid_displays(displays))
                 .unwrap_or_default(),
+            room: toml.room.filter(|&room| valid_size(room)),
         }
     }
 }
@@ -348,6 +440,7 @@ impl From<ConfigClient> for TomlClient {
             leave_hook,
             place: client.place,
             displays: Some(client.displays).filter(|displays| !displays.is_empty()),
+            room: client.room,
         }
     }
 }
@@ -438,6 +531,7 @@ impl Config {
             config_toml,
             watcher,
             watch_rx,
+            writer: None,
         };
         config.watch()?;
         Ok(config)
@@ -446,11 +540,6 @@ impl Config {
     fn watch(&mut self) -> Result<(), notify::Error> {
         self.watcher
             .watch(&self.config_dir, notify::RecursiveMode::NonRecursive)?;
-        Ok(())
-    }
-
-    fn unwatch(&mut self) -> Result<(), notify::Error> {
-        self.watcher.unwatch(&self.config_dir)?;
         Ok(())
     }
 
@@ -465,6 +554,8 @@ impl Config {
                         | EventKind::Modify(ModifyKind::Data(_))
                         | EventKind::Remove(_)
                 )
+                // it is about to be replaced by what we already know
+                && !self.writer.as_ref().is_some_and(Writer::is_busy)
                 && self.read_from_disk()?
             {
                 return Ok(());
@@ -616,7 +707,8 @@ impl Config {
         Ok(changed)
     }
 
-    pub fn write_back(&mut self) -> Result<(), io::Error> {
+    /// Save this in the background, see [`Self::flush`].
+    pub fn write_back(&mut self) {
         log::info!("writing config to {:?}", self.config_path);
         /* the new config */
         let new_config = self.config_toml.clone().unwrap_or_default();
@@ -631,20 +723,14 @@ impl Config {
          * For now we just override the config file.
          */
 
-        let _ = self.unwatch();
-        /* write new config to file */
-        if let Some(p) = self.config_path().parent() {
-            fs::create_dir_all(p)?;
-        }
-        {
-            let mut f = File::create(self.config_path())?;
-            f.write_all(new_config.as_bytes())?;
-            f.sync_all()?;
-        }
+        let path = &self.config_path;
+        let writer = self.writer.get_or_insert_with(|| Writer::new(path.clone()));
+        writer.write(new_config);
+    }
 
-        let _ = self.watch();
-
-        Ok(())
+    /// Wait until everything is saved.
+    pub fn flush(&mut self) {
+        self.writer = None;
     }
 }
 
@@ -683,7 +769,8 @@ mod tests {
             config.clear_clients();
             // the service sets all clients before it saves
             config.set_clients(vec![]);
-            config.write_back().unwrap();
+            config.write_back();
+            config.flush();
             assert!(open().clients().is_empty());
         });
     }
@@ -693,7 +780,8 @@ mod tests {
         with_config("keep", ONE_CLIENT, |open| {
             let mut config = open();
             config.set_clients(vec![]);
-            config.write_back().unwrap();
+            config.write_back();
+            config.flush();
             let clients = open().clients();
             assert_eq!(clients.len(), 1);
             assert_eq!(clients[0].hostname.as_deref(), Some("studio"));
@@ -715,11 +803,16 @@ mod tests {
             assert!(clients[0].displays.is_empty());
             clients[0].place = Some(place);
             clients[0].displays = displays.clone();
+            clients[0].room = Some((4000, 2000));
             config.set_clients(clients);
-            config.write_back().unwrap();
+            config.write_back();
+            config.flush();
             let clients = open().clients();
             assert_eq!(clients[0].place, Some(place));
             assert_eq!(clients[0].displays, displays);
+            assert_eq!(clients[0].room, Some((4000, 2000)));
+            // which is no reason to load it again
+            assert!(!config.read_from_disk().unwrap());
             // which is all that older versions look at
             assert_eq!(clients[0].pos, Position::Right);
             assert_eq!(clients[0].hostname.as_deref(), Some("studio"));
@@ -732,10 +825,12 @@ mod tests {
             let mut config = open();
             let clients = config.clients();
             config.set_clients(clients);
-            config.write_back().unwrap();
+            config.write_back();
+            config.flush();
             let content = fs::read_to_string(config.config_path()).unwrap();
             assert!(content.contains("studio"));
             assert!(!content.contains("place") && !content.contains("displays"));
+            assert!(!content.contains("room"));
         });
     }
 
@@ -743,13 +838,54 @@ mod tests {
     fn absurd_places_are_ignored() {
         let content = format!(
             "{ONE_CLIENT}place = {{ x = 2000000000, y = 0 }}\n\
-             displays = [{{ x = 0, y = 0, width = 0, height = -1 }}]\n"
+             displays = [{{ x = 0, y = 0, width = 0, height = -1 }}]\n\
+             room = [0, 40000]\n"
         );
         with_config("absurd", &content, |open| {
             let clients = open().clients();
             assert_eq!(clients.len(), 1);
             assert_eq!(clients[0].place, None);
             assert!(clients[0].displays.is_empty());
+            assert_eq!(clients[0].room, None);
+        });
+    }
+
+    #[test]
+    fn saving_replaces_the_file_at_once() {
+        with_config("replace", ONE_CLIENT, |open| {
+            let mut config = open();
+            let path = config.config_path().to_owned();
+            // whoever has opened the old one still sees all of it
+            let mut old = File::open(&path).unwrap();
+            for port in 5000..5100 {
+                config.set_port(port);
+                config.write_back();
+            }
+            config.flush();
+            let mut content = String::new();
+            io::Read::read_to_string(&mut old, &mut content).unwrap();
+            assert_eq!(content, ONE_CLIENT);
+            // the last one counts, and nothing else is left
+            assert_eq!(open().port(), 5099);
+            let files = fs::read_dir(path.parent().unwrap()).unwrap();
+            assert_eq!(files.count(), 1);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_config_stays_a_link() {
+        with_config("link", ONE_CLIENT, |open| {
+            let mut config = open();
+            let path = config.config_path().to_owned();
+            let target = path.with_file_name("elsewhere.toml");
+            fs::rename(&path, &target).unwrap();
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            config.set_port(5001);
+            config.write_back();
+            config.flush();
+            assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+            assert!(fs::read_to_string(&target).unwrap().contains("5001"));
         });
     }
 }

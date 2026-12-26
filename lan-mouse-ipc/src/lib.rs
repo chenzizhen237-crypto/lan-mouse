@@ -207,6 +207,10 @@ pub struct ClientState {
     /// coordinates. Empty if it never told.
     #[serde(default)]
     pub displays: Vec<Rect>,
+    /// The space which is kept for its displays, see [`layout::Block::room`].
+    /// [`layout::ASSUMED_SIZE`] if this is `None`.
+    #[serde(default)]
+    pub room: Option<(i32, i32)>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

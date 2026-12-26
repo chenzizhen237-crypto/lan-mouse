@@ -14,6 +14,8 @@ pub struct DummyInputCapture {
     start: Option<Instant>,
     interval: Interval,
     offset: (i32, i32),
+    /// where the cursor would be
+    cursor: (i32, i32),
 }
 
 impl DummyInputCapture {
@@ -22,6 +24,7 @@ impl DummyInputCapture {
             start: None,
             interval: time::interval(Duration::from_millis(1)),
             offset: (0, 0),
+            cursor: (0, 100),
         }
     }
 }
@@ -53,9 +56,13 @@ impl Capture for DummyInputCapture {
     fn crossed_at(&self) -> Option<CrossedAt> {
         Some(CrossedAt {
             pos: Position::Left,
-            x: 0,
-            y: 100,
+            x: self.cursor.0,
+            y: self.cursor.1,
         })
+    }
+
+    fn place_cursor(&mut self, x: i32, y: i32) {
+        self.cursor = (x, y);
     }
 }
 

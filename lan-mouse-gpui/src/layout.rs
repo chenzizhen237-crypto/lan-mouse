@@ -3,7 +3,7 @@
 
 use lan_mouse_ipc::layout::{Point, Rect, bounds};
 
-/// Space around everything, which also makes it possible to drop something there.
+/// space around everything
 const MARGIN: f32 = 32.;
 /// the longest edge of a display, if there is a lot of space
 const MAX_EDGE: f32 = 280.;
@@ -27,10 +27,20 @@ pub struct Fit {
 }
 
 impl Fit {
-    /// Shows all of `rects` in the middle of the available space.
-    pub fn new(width: f32, height: f32, rects: &[Rect]) -> Self {
-        let all = bounds(rects).unwrap_or(Rect::new(0, 0, 1, 1));
-        let longest = rects.iter().map(|r| r.width.max(r.height)).max();
+    /// Shows all displays and devices in the middle of the available space, with space
+    /// for each device on every side of the displays. This is needed while one is
+    /// dragged, but if it was only there then, everything would move below the cursor.
+    pub fn new(width: f32, height: f32, displays: &[Rect], devices: &[Rect]) -> Self {
+        let desk = bounds(displays).unwrap_or(Rect::new(0, 0, 1, 1));
+        let (x, y) = devices.iter().fold((0, 0), |(x, y), device| {
+            (x.max(device.width), y.max(device.height))
+        });
+        let (across, down) = (desk.width + 2 * x, desk.height + 2 * y);
+        let around = Rect::new(desk.x - x, desk.y - y, across, down);
+        let rects = || displays.iter().chain(devices).copied();
+        let all: Vec<_> = rects().chain([around]).collect();
+        let all = bounds(&all).unwrap_or(around);
+        let longest = rects().map(|r| r.width.max(r.height)).max();
         let along = |space: f32, length: i32| (space - 2. * MARGIN).max(1.) / length.max(1) as f32;
         let scale = along(width, all.width)
             .min(along(height, all.height))
@@ -112,17 +122,25 @@ mod tests {
             vec![LAPTOP],
             vec![LAPTOP, Rect::new(1500, -600, 2560, 1440)],
             vec![LAPTOP, Rect::new(-1920, 200, 1920, 1080)],
-            (0..12)
-                .map(|i| Rect::new(1500, i * 1080 - 5000, 1920, 1080))
-                .chain([LAPTOP])
+            [LAPTOP]
+                .into_iter()
+                .chain((0..12).map(|i| Rect::new(1500, i * 1080 - 5000, 1920, 1080)))
                 .collect(),
         ];
         // the usual and the smallest window, and one which is not measured yet
         for (width, height) in [(575., 502.), (455., 462.), (1400., 900.), (0., 0.)] {
             for rects in &cases {
-                let fit = Fit::new(width, height, rects);
-                for rect in rects {
-                    let area = fit.area(rect);
+                let (displays, devices) = rects.split_at(1);
+                let fit = Fit::new(width, height, displays, devices);
+                // wherever one of them is dragged to
+                let landings = devices.iter().flat_map(|d| {
+                    [
+                        Rect::new(-d.width, -d.height, d.width, d.height),
+                        Rect::new(LAPTOP.width, LAPTOP.height, d.width, d.height),
+                    ]
+                });
+                for rect in rects.iter().copied().chain(landings) {
+                    let area = fit.area(&rect);
                     if width > 0. {
                         assert!(area.x >= 0. && area.x + area.width <= width, "{area:?}");
                         assert!(area.y >= 0. && area.y + area.height <= height, "{area:?}");
@@ -139,14 +157,14 @@ mod tests {
     #[test]
     fn touching_displays_touch_in_the_window() {
         let right = Rect::new(1500, 333, 1111, 777);
-        let fit = Fit::new(575., 502., &[LAPTOP, right]);
+        let fit = Fit::new(575., 502., &[LAPTOP], &[right]);
         let (laptop, right) = (fit.area(&LAPTOP), fit.area(&right));
         assert_eq!(laptop.x + laptop.width, right.x);
     }
 
     #[test]
     fn points_of_the_window_are_converted_back() {
-        let fit = Fit::new(575., 502., &[LAPTOP, Rect::new(-1920, 200, 1920, 1080)]);
+        let fit = Fit::new(575., 502., &[LAPTOP], &[Rect::new(-1920, 200, 1920, 1080)]);
         for (x, y) in [(0, 0), (1500, 1000), (-1920, 200)] {
             let area = fit.area(&Rect::new(x, y, 10, 10));
             let point = fit.point(area.x, area.y);

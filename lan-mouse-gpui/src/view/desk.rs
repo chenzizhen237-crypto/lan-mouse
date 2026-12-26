@@ -239,11 +239,12 @@ impl MainView {
         let this = self.controller.read(cx);
         let (lang, model) = (this.lang, &this.model);
         let (screens, places) = (model.screens(), model.arrangement());
-        let all: Vec<_> = screens.iter().chain(places.values()).copied().collect();
+        let devices: Vec<_> = places.values().copied().collect();
         let fit = Fit::new(
             f32::from(available.width),
             f32::from(available.height),
-            &all,
+            &screens,
+            &devices,
         );
 
         let here = model.local_has_input();
@@ -495,10 +496,14 @@ fn display_parts(displays: &[Rect], place: &Rect, fit: &Fit) -> Vec<Area> {
         return vec![];
     };
     let whole = fit.area(place);
+    // there may be less space than they need
+    let x = |x: i32| (x - bounds.x) * place.width / bounds.width;
+    let y = |y: i32| (y - bounds.y) * place.height / bounds.height;
     let part = |display: &Rect| {
-        let (x, y) = (display.x - bounds.x, display.y - bounds.y);
-        let (width, height) = display.size();
-        let area = fit.area(&Rect::new(place.x + x, place.y + y, width, height));
+        let (left, top) = (x(display.x), y(display.y));
+        let width = x(display.x + display.width) - left;
+        let height = y(display.y + display.height) - top;
+        let area = fit.area(&Rect::new(place.x + left, place.y + top, width, height));
         Area {
             x: area.x - whole.x,
             y: area.y - whole.y,

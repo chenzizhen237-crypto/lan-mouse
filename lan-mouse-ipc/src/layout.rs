@@ -18,7 +18,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::Position;
+use crate::{ClientConfig, ClientState, Position};
 
 /// more than anybody puts on a desk, and few enough for one datagram
 pub const MAX_DISPLAYS: usize = 8;
@@ -137,11 +137,16 @@ fn coordinate(side: Position, point: Point) -> i32 {
 /// everything which comes from the network or a file.
 pub fn valid_displays(displays: &[Rect]) -> bool {
     (1..=MAX_DISPLAYS).contains(&displays.len())
-        && displays.iter().all(|d| {
-            (1..=MAX_SIZE).contains(&d.width)
-                && (1..=MAX_SIZE).contains(&d.height)
-                && valid_point(d.origin())
-        })
+        && displays
+            .iter()
+            .all(|d| valid_size(d.size()) && valid_point(d.origin()))
+        // and so that they do not take up the whole desk together
+        && bounds(displays).is_some_and(|all| valid_size(all.size()))
+}
+
+pub fn valid_size((width, height): (i32, i32)) -> bool {
+    let range = 1..=MAX_SIZE;
+    range.contains(&width) && range.contains(&height)
 }
 
 pub fn valid_point(point: Point) -> bool {
@@ -163,39 +168,153 @@ pub fn bounds(rects: &[Rect]) -> Option<Rect> {
 pub struct Block {
     /// size of all its displays together
     pub size: (i32, i32),
+    /// The space which is kept for it. This only grows if nothing else is there, so a
+    /// computer which reports another size never moves the others.
+    pub room: (i32, i32),
     /// where the user has put it, `None` if they only chose a side
     pub place: Option<Point>,
     pub side: Position,
+    /// switched on: these come first
+    pub active: bool,
+}
+
+impl Block {
+    pub fn of(config: &ClientConfig, state: &ClientState) -> Self {
+        let room = state.room.unwrap_or(ASSUMED_SIZE);
+        Self {
+            size: bounds(&state.displays).map_or(room, |bounds| bounds.size()),
+            room,
+            place: config.place,
+            side: config.pos,
+            active: state.active,
+        }
+    }
 }
 
 /// Where all blocks are, in the same order. A block stays where the user has put
 /// it if possible. Otherwise, because displays have changed, it is moved as little
 /// as possible.
 pub fn arrange(ours: &[Rect], blocks: &[Block]) -> Vec<Rect> {
+    let rooms = rooms(ours, blocks);
+    let blocks = blocks.iter().zip(&rooms);
+    blocks
+        .map(|(block, room)| within(ours, room, block))
+        .collect()
+}
+
+/// The space which is kept for each block. The sizes of the blocks do not matter here.
+fn rooms(ours: &[Rect], blocks: &[Block]) -> Vec<Rect> {
     let mut placed: Vec<Option<Rect>> = vec![None; blocks.len()];
     let others = |placed: &[Option<Rect>]| placed.iter().flatten().copied().collect::<Vec<_>>();
-    // those which can stay come first, so that no other block takes their place
-    for (i, block) in blocks.iter().enumerate() {
-        if let Some(place) = block.place {
-            let rect = Rect::at(place, block.size);
+    // what is switched off never is in the way of what is on
+    for active in [true, false] {
+        // those which can stay come first, so that no other block takes their place
+        for (i, block) in blocks.iter().enumerate() {
+            let Some(place) = block.place.filter(|_| block.active == active) else {
+                continue;
+            };
+            let rect = Rect::at(place, block.room);
             if is_free(&rect, ours, &others(&placed)) && touches(&rect, ours) {
                 placed[i] = Some(rect);
             }
         }
-    }
-    for with_place in [true, false] {
-        for (i, block) in blocks.iter().enumerate() {
-            if placed[i].is_some() || block.place.is_some() != with_place {
-                continue;
+        for with_place in [true, false] {
+            for (i, block) in blocks.iter().enumerate() {
+                let now = block.active == active && block.place.is_some() == with_place;
+                if placed[i].is_some() || !now {
+                    continue;
+                }
+                let wish = block
+                    .place
+                    .unwrap_or_else(|| centred(ours, block.room, block.side));
+                let others = others(&placed);
+                placed[i] = Some(settle(ours, &others, block.room, wish, Some(block.side)));
             }
-            let wish = block
-                .place
-                .unwrap_or_else(|| centred(ours, block.size, block.side));
-            let others = others(&placed);
-            placed[i] = Some(settle(ours, &others, block.size, wish, Some(block.side)));
         }
     }
     placed.into_iter().flatten().collect()
+}
+
+/// Where the block is in its room: still touching our displays. What does not fit
+/// into the room is not shown.
+fn within(ours: &[Rect], room: &Rect, block: &Block) -> Rect {
+    let width = block.size.0.min(room.width);
+    let height = block.size.1.min(room.height);
+    let (mut x, mut y) = (room.x, room.y);
+    if block.place.is_none() {
+        x += (room.width - width) / 2;
+        y += (room.height - height) / 2;
+    }
+    let touching = ours.iter().flat_map(|display| {
+        SIDES
+            .into_iter()
+            .filter_map(move |side| Some((side, display.touch(side, room)?)))
+    });
+    if let Some((side, (from, to))) = touching.max_by_key(|(_, common)| len(*common)) {
+        let along = |start: i32, length: i32| {
+            let touch = min_touch(to - from, length);
+            start.clamp(from + touch - length, to - touch)
+        };
+        match side {
+            Position::Left => x = room.x + room.width - width,
+            Position::Right => x = room.x,
+            Position::Top => y = room.y + room.height - height,
+            Position::Bottom => y = room.y,
+        }
+        if upright(side) {
+            y = along(y, height);
+        } else {
+            x = along(x, width);
+        }
+    }
+    Rect::new(x, y, width, height)
+}
+
+/// The room this block should get because it has grown, `None` if it does not need any
+/// or if something else is there. Nothing which matters to the others changes by this.
+pub fn grown(ours: &[Rect], blocks: &[Block], i: usize) -> Option<(i32, i32)> {
+    let block = blocks.get(i)?;
+    let size = (
+        block.room.0.max(block.size.0),
+        block.room.1.max(block.size.1),
+    );
+    if size == block.room {
+        return None;
+    }
+    let before = rooms(ours, blocks);
+    let mut blocks = blocks.to_vec();
+    blocks[i].room = size;
+    let after = rooms(ours, &blocks);
+    let stays = common_part(&before[i], &after[i]) == Some(before[i]);
+    let mut others = blocks.iter().enumerate().filter(|&(j, _)| j != i);
+    let unchanged = others.all(|(j, other)| {
+        // what is switched off has to make room for what is on
+        before[j] == after[j] || (blocks[i].active && !other.active)
+    });
+    (stays && unchanged).then_some(size)
+}
+
+fn common_part(a: &Rect, b: &Rect) -> Option<Rect> {
+    let (left, right) = common(a.along(Position::Top), b.along(Position::Top))?;
+    let (top, bottom) = common(a.along(Position::Left), b.along(Position::Left))?;
+    Some(Rect::new(left, top, right - left, bottom - top))
+}
+
+/// The user puts a block here: it gets the nearest free place. They have seen what the
+/// others look like, so from now on that is the room which is kept for them.
+pub fn put(ours: &[Rect], blocks: &mut [Block], i: usize, wish: Point) -> Option<Rect> {
+    let size = blocks.get(i)?.size;
+    let mut others = arrange(ours, blocks);
+    for (block, rect) in blocks.iter_mut().zip(&others) {
+        block.room = rect.size();
+    }
+    others.remove(i);
+    let rect = settle(ours, &others, size, wish, None);
+    let block = &mut blocks[i];
+    block.room = size;
+    block.place = Some(rect.origin());
+    block.side = side_of(ours, &rect);
+    Some(rect)
 }
 
 /// in the middle of this side

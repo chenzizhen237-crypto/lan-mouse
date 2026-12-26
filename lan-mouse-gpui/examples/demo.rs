@@ -7,7 +7,7 @@
 //! The screens are numbered like those in `design/ui/PLAN.md`. Some more are
 //! `04-manual`, `05-manual`, `06-trust`, `fingerprint`, `port`, `remove`, `off`
 //! and `many`. The arrangement of the displays is also shown by `displays`, `side`
-//! and `unknown`.
+//! and `unknown`, and `drag` while a device is dragged.
 
 use lan_mouse_gpui::demo::{Args, run};
 

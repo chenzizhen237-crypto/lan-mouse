@@ -1,5 +1,5 @@
 use crate::{
-    arrangement::{self, Route, Side},
+    arrangement::{self, Peer, Put, Route, Side},
     capture::{Capture, CaptureType, ICaptureEvent},
     client::ClientManager,
     config::{Config, ConfigClient},
@@ -23,7 +23,7 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex, RwLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use thiserror::Error;
 use tokio::{process::Command, signal, sync::Notify, time::MissedTickBehavior};
@@ -86,6 +86,8 @@ pub struct Service {
     displays: Vec<Rect>,
     /// what the capture was told about each of its edges
     routes: HashMap<ClientHandle, Route>,
+    /// what peers have told about their displays
+    unsaved: Unsaved,
 }
 
 #[derive(Debug)]
@@ -105,6 +107,38 @@ const WINDOW_ID_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// how often to look for changed displays, here and on other devices
 const DISPLAYS_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How long the displays of the clients have to stay the same before they are saved,
+/// and how often that happens at most. Peers decide when they change.
+const STABLE: Duration = Duration::from_secs(5);
+const MIN_SAVE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// when to save what peers have changed
+#[derive(Default)]
+struct Unsaved {
+    changed: Option<Instant>,
+    saved: Option<Instant>,
+}
+
+impl Unsaved {
+    fn change(&mut self, now: Instant) {
+        self.changed = Some(now);
+    }
+
+    /// Whether to save now, which is only said once.
+    fn due(&mut self, now: Instant) -> bool {
+        let over = |since: Instant, time| now.saturating_duration_since(since) >= time;
+        let due = self.changed.is_some_and(|changed| over(changed, STABLE))
+            && self
+                .saved
+                .is_none_or(|saved| over(saved, MIN_SAVE_INTERVAL));
+        if due {
+            self.changed = None;
+            self.saved = Some(now);
+        }
+        due
+    }
+}
 
 /// `None` if there is no portal backend that could make use of the identifier
 fn to_emulation_window_id(
@@ -226,6 +260,7 @@ impl Service {
             active_client: None,
             displays: vec![],
             routes: Default::default(),
+            unsaved: Default::default(),
         };
         Ok(service)
     }
@@ -281,6 +316,10 @@ impl Service {
         self.emulation.terminate().await;
         log::debug!("terminating dns resolver ...");
         self.resolver.terminate().await;
+        if self.unsaved.changed.is_some() {
+            self.save_config();
+        }
+        self.config.flush();
 
         Ok(())
     }
@@ -354,7 +393,7 @@ impl Service {
             }
             // the listener remembers which connection asked for it
             FrontendRequest::WatchControl => self.notify_control(),
-            FrontendRequest::ReleaseCapture => self.capture.release(),
+            FrontendRequest::ReleaseCapture => self.capture.release(None),
             FrontendRequest::SetReleaseBind(keys) => self.set_release_bind(keys),
         }
     }
@@ -378,45 +417,42 @@ impl Service {
             self.emulation.set_displays(displays.clone());
             self.notify_frontend(FrontendEvent::Displays(displays));
         }
-        let resized = self.client_manager.take_resized();
-        if !resized.is_empty() {
-            // they are needed when the client is offline
+        for handle in self.client_manager.take_resized() {
+            // it is needed when the client is offline
+            self.unsaved.change(Instant::now());
+            self.broadcast_client(handle);
+        }
+        if self.unsaved.due(Instant::now()) {
             self.save_config();
         }
-        for handle in resized {
-            self.broadcast_client(handle);
+    }
+
+    /// Our displays. Without knowing them, only the side of a client has a meaning.
+    fn screens(&self) -> Vec<Rect> {
+        match self.displays[..] {
+            [] => vec![Rect::new(0, 0, ASSUMED_SIZE.0, ASSUMED_SIZE.1)],
+            _ => self.displays.clone(),
         }
     }
 
     /// Tell the capture where the clients are, as far as it does not know yet.
     fn arrange(&mut self) {
-        let clients = self.client_manager.get_client_states();
-        let placed = arrangement::arrange(&self.displays, &clients);
-        // The way back to whoever controls this device does not depend on where we
-        // would enter it.
-        let controlling: HashSet<_> = self
-            .incoming_conn_info
-            .values()
-            .filter(|incoming| incoming.entered)
-            .filter_map(|incoming| self.client_manager.get_client(incoming.addr))
-            .collect();
-        let outgoing = clients.iter().zip(&placed);
-        let outgoing = outgoing.filter(|((_, _, state), _)| state.active);
-        let outgoing = outgoing.map(|((handle, config, state), placed)| {
-            let route = match controlling.contains(handle) {
-                true => Route::default(),
-                false => arrangement::route(&self.displays, config, state, placed),
-            };
-            (*handle, route)
+        let mut clients = self.client_manager.get_client_states();
+        for (handle, room) in arrangement::grow(&self.screens(), &mut clients) {
+            self.client_manager.set_room(handle, room);
+            self.unsaved.change(Instant::now());
+            self.broadcast_client(handle);
+        }
+        let incoming = self.incoming_conn_info.iter();
+        let peers = incoming.map(|(&handle, incoming)| Peer {
+            handle,
+            client: self.client_manager.get_client(incoming.addr),
+            entered: incoming.entered,
+            way_back: &incoming.way_back,
+            pos: incoming.pos,
         });
-        let incoming = self.incoming_conn_info.iter().map(|(&handle, incoming)| {
-            let route = match incoming.entered {
-                true => arrangement::way_back(&self.displays, &incoming.way_back, incoming.pos),
-                false => Route::default(),
-            };
-            (handle, route)
-        });
-        for (handle, route) in outgoing.chain(incoming) {
+        let peers: Vec<_> = peers.collect();
+        for (handle, route) in arrangement::routes(&self.displays, &clients, &peers) {
             if self.routes.get(&handle) != Some(&route) {
                 self.capture.arrange(handle, route.clone());
                 self.routes.insert(handle, route);
@@ -480,14 +516,13 @@ impl Service {
                 leave_hook: c.leave_cmd,
                 place: c.place,
                 displays: s.displays,
+                room: s.room,
             })
             .collect();
         self.config.set_clients(clients);
         let authorized_keys = self.authorized_keys.read().expect("lock").clone();
         self.config.set_authorized_keys(authorized_keys);
-        if let Err(e) = self.config.write_back() {
-            log::warn!("failed to write config: {e}");
-        }
+        self.config.write_back();
     }
 
     fn handle_config_change(&mut self) {
@@ -584,7 +619,14 @@ impl Service {
                 self.emulation_status = Status::Enabled;
                 self.notify_frontend(FrontendEvent::EmulationStatus(self.emulation_status));
             }
-            EmulationEvent::ReleaseNotify => self.capture.release(),
+            EmulationEvent::ReleaseNotify { at } => {
+                // it comes from the peer
+                let ours = |&(x, y): &(i32, i32)| {
+                    let point = Rect::new(x, y, 1, 1);
+                    self.displays.iter().any(|d| d.overlaps(&point))
+                };
+                self.capture.release(at.filter(ours));
+            }
             EmulationEvent::Connected { addr, fingerprint } => {
                 // it is back, so do not wait until it is looked for again
                 if let Some(handle) = self.client_manager.get_client(addr) {
@@ -886,17 +928,17 @@ impl Service {
 
     fn update_place(&mut self, handle: ClientHandle, place: Point) {
         let clients = self.client_manager.get_client_states();
-        // without knowing our displays, only the side has a meaning
-        let ours = match self.displays[..] {
-            [] => vec![Rect::new(0, 0, ASSUMED_SIZE.0, ASSUMED_SIZE.1)],
-            _ => self.displays.clone(),
-        };
         let put = valid_point(place)
-            .then(|| arrangement::put(&ours, &clients, handle, place))
+            .then(|| arrangement::put(&self.screens(), &clients, handle, place))
             .flatten();
         match put {
-            Some((_, pos)) if self.displays.is_empty() => self.update_pos(handle, pos),
-            Some((place, pos)) => {
+            Some(Put { pos, .. }) if self.displays.is_empty() => self.update_pos(handle, pos),
+            Some(Put { place, pos, rooms }) => {
+                for (other, room) in rooms {
+                    if self.client_manager.set_room(other, room) && other != handle {
+                        self.broadcast_client(other);
+                    }
+                }
                 // The capture finds out in `arrange`. It must not be created again for
                 // this, because that would end the connection.
                 self.client_manager.set_place(handle, Some(place));
@@ -1002,6 +1044,25 @@ impl std::fmt::Display for HookKind {
 mod tests {
     use super::*;
     use scancode::Linux::{KeyA, KeyLeftCtrl};
+
+    #[test]
+    fn changes_of_peers_are_saved_rarely() {
+        let start = Instant::now();
+        let mut unsaved = Unsaved::default();
+        let mut saves = vec![];
+        for second in 0..200 {
+            let now = start + Duration::from_secs(second);
+            // it alternates for a while, and then only from time to time
+            if (10..30).contains(&second) || matches!(second, 40 | 50 | 120) {
+                unsaved.change(now);
+            }
+            if unsaved.due(now) {
+                saves.push(second);
+            }
+        }
+        assert_eq!(saves, [34, 94, 154]);
+        assert!(unsaved.changed.is_none());
+    }
 
     #[test]
     fn release_bind_needs_two_different_known_keys() {

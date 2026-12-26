@@ -108,9 +108,14 @@ which the daemon and the frontend share.
 - `place` in the configuration is the top left corner of the displays of the other device, in the coordinates of our own
   displays. All its displays are moved together. They touch ours, and never overlap anything.
 - `displays` is what the device last told about its displays, for when it is offline. Before it ever did, 1920x1080 is
-  assumed.
+  assumed. They are saved after they have not changed for 5s, and at most once a minute.
+- `room` is the size of the space which is kept for the device. If its displays become larger, it gets more, but only if
+  nothing else is there. Otherwise a part of them is not shown and cannot be crossed, until the user moves the device. So
+  a device never moves another one, or its crossing, by what it tells about itself.
+- Devices which are switched off are placed after all others, so they are never in the way.
 - `position` is still written, for older versions. A client without a `place` has that whole side: it leads to the whole
-  opposite side, in proportion. Another device which has a place on that side comes first there.
+  opposite side, in proportion. No other side ever leads to it, even if there is no space to show it there. Another
+  device which has a place on that side comes first there.
 - If displays are added, removed or changed, each device moves to the nearest free place on the same side. The configured
   place stays the same, so it returns together with a display.
 
@@ -121,6 +126,7 @@ The device which is entered from owns the arrangement. Nothing about it is share
 - When the pointer crosses, `EnterAt` contains the point where it appears. `WayBack` says at which parts of the edges it
   comes back in this session. It is sent before and then every 100ms, so losing it does not matter.
 - When the pointer gets there, the answer is `LeaveAt` with that point, and the pointer continues at the matching place.
+  It contains the session, so one which arrives late does not end the next session.
 - While a device is controlled, its own arrangement of the controlling device has no effect. Its other clients are still
   reached as usual.
 

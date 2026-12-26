@@ -101,8 +101,14 @@ pub enum ProtoEvent {
     EnterAt { pos: Position, x: i32, y: i32 },
     /// [`ProtoEvent::Leave`] of the listen side: the cursor left at this point, which
     /// is in the coordinates of its own displays. Only as an answer to
-    /// [`ProtoEvent::EnterAt`].
-    LeaveAt { pos: Position, x: i32, y: i32 },
+    /// [`ProtoEvent::EnterAt`]. It only ends that session, so it does not matter if it
+    /// arrives late.
+    LeaveAt {
+        session: u32,
+        pos: Position,
+        x: i32,
+        y: i32,
+    },
 }
 
 impl Display for ProtoEvent {
@@ -125,7 +131,9 @@ impl Display for ProtoEvent {
                 write!(f, "Hello({s})")
             }
             ProtoEvent::EnterAt { pos, x, y } => write!(f, "EnterAt({pos}, {x}, {y})"),
-            ProtoEvent::LeaveAt { pos, x, y } => write!(f, "LeaveAt({pos}, {x}, {y})"),
+            ProtoEvent::LeaveAt { session, pos, x, y } => {
+                write!(f, "LeaveAt({session}, {pos}, {x}, {y})")
+            }
         }
     }
 }
@@ -264,6 +272,7 @@ impl TryFrom<[u8; MAX_EVENT_SIZE]> for ProtoEvent {
                 y: decode_i32(&mut buf)?,
             }),
             EventType::LeaveAt => Ok(Self::LeaveAt {
+                session: decode_u32(&mut buf)?,
                 pos: decode_u8(&mut buf)?.try_into()?,
                 x: decode_i32(&mut buf)?,
                 y: decode_i32(&mut buf)?,
@@ -349,7 +358,13 @@ impl From<ProtoEvent> for ([u8; MAX_EVENT_SIZE], usize) {
                         encode_u8(buf, len, *b);
                     }
                 }
-                ProtoEvent::EnterAt { pos, x, y } | ProtoEvent::LeaveAt { pos, x, y } => {
+                ProtoEvent::EnterAt { pos, x, y } => {
+                    encode_u8(buf, len, pos as u8);
+                    encode_i32(buf, len, x);
+                    encode_i32(buf, len, y);
+                }
+                ProtoEvent::LeaveAt { session, pos, x, y } => {
+                    encode_u32(buf, len, session);
                     encode_u8(buf, len, pos as u8);
                     encode_i32(buf, len, x);
                     encode_i32(buf, len, y);

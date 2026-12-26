@@ -9,7 +9,7 @@ use slab::Slab;
 
 use lan_mouse_ipc::{
     ClientConfig, ClientHandle, ClientState, Position,
-    layout::{Point, Rect},
+    layout::{Point, Rect, bounds},
 };
 
 use crate::config::ConfigClient;
@@ -44,6 +44,9 @@ impl ClientManager {
         let state = ClientState {
             active: config_client.active,
             ips: HashSet::from_iter(config.fix_ips.iter().cloned()),
+            room: config_client
+                .room
+                .or_else(|| bounds(&config_client.displays).map(|all| all.size())),
             displays: config_client.displays,
             ..Default::default()
         };
@@ -330,6 +333,17 @@ impl ClientManager {
                 s.displays = displays;
                 self.resized.borrow_mut().insert(handle);
             }
+        }
+    }
+
+    /// How much space is kept for the client. Returns whether that is new.
+    pub(crate) fn set_room(&self, handle: ClientHandle, room: (i32, i32)) -> bool {
+        match self.clients.borrow_mut().get_mut(handle as usize) {
+            Some((_, s)) if s.room != Some(room) => {
+                s.room = Some(room);
+                true
+            }
+            _ => false,
         }
     }
 

@@ -13,7 +13,13 @@ fn p(x: i32, y: i32) -> Point {
 }
 
 fn block(size: (i32, i32), place: Option<Point>, side: Position) -> Block {
-    Block { size, place, side }
+    Block {
+        size,
+        room: size,
+        place,
+        side,
+        active: true,
+    }
 }
 
 fn check(ours: &[Rect], blocks: &[Rect]) {
@@ -38,6 +44,9 @@ fn displays_from_elsewhere_are_checked() {
         vec![LAPTOP, Rect::new(0, 0, i32::MAX, 100)],
         vec![Rect::new(i32::MIN, 0, 100, 100)],
         vec![Rect::new(0, i32::MAX, 100, 100)],
+        // small ones, but far apart
+        vec![Rect::new(0, 0, 9, 9), Rect::new(0, 40_000, 9, 9)],
+        vec![Rect::new(-200_000, 0, 9, 9), Rect::new(200_000, 0, 9, 9)],
     ] {
         assert!(!valid_displays(&invalid), "{invalid:?}");
     }
@@ -189,6 +198,79 @@ fn changed_displays_never_make_a_block_unreachable() {
     assert_eq!(side_of(&[LAPTOP], &after[1]), Right);
     // and everything returns with the monitor
     assert_eq!(arrange(&[LAPTOP, MONITOR], &blocks), before);
+}
+
+#[test]
+fn block_stays_in_its_room() {
+    for (place, side) in [
+        (p(1500, 900), Right),
+        (p(1500, -1100), Right),
+        (p(-1920, 40), Left),
+        (p(-1800, -1080), Top),
+        (p(1400, 1000), Bottom),
+    ] {
+        let mut block = block(ASSUMED_SIZE, Some(place), side);
+        let room = arrange(&[LAPTOP], &[block])[0];
+        assert_eq!(room.origin(), place);
+        for size in [(1500, 1000), (300, 200), (5000, 90), (1, 1), (9999, 9999)] {
+            block.size = size;
+            let rect = arrange(&[LAPTOP], &[block])[0];
+            assert!(touches(&rect, &[LAPTOP]), "{rect:?}");
+            assert_eq!(side_of(&[LAPTOP], &rect), side);
+            assert_eq!(common_part(&rect, &room), Some(rect));
+        }
+    }
+}
+
+#[test]
+fn block_grows_where_it_stands_and_only_into_free_space() {
+    let mut blocks = [
+        block((600, 400), Some(p(-600, 0)), Left),
+        block((600, 400), Some(p(-600, 500)), Left),
+        block((600, 400), None, Right),
+    ];
+    let before = arrange(&[LAPTOP], &blocks);
+    // no longer than the gap
+    for (size, expected) in [((900, 500), Some((900, 500))), ((900, 501), None)] {
+        blocks[0].size = size;
+        assert_eq!(grown(&[LAPTOP], &blocks, 0), expected);
+    }
+    blocks[0] = Block {
+        size: (900, 500),
+        room: (900, 500),
+        ..blocks[0]
+    };
+    let after = arrange(&[LAPTOP], &blocks);
+    assert_eq!(after[0], Rect::new(-900, 0, 900, 500));
+    assert_eq!(after[1..], before[1..]);
+    // it is smaller than its room, or there is none for it
+    assert_eq!(grown(&[LAPTOP], &blocks, 1), None);
+    assert_eq!(grown(&[LAPTOP], &blocks, 3), None);
+    // what is off makes room
+    blocks[1].active = false;
+    blocks[0].size = (900, 600);
+    assert_eq!(grown(&[LAPTOP], &blocks, 0), Some((900, 600)));
+    // but does not take any
+    blocks[0].active = false;
+    blocks[1].active = true;
+    assert_eq!(grown(&[LAPTOP], &blocks, 0), None);
+}
+
+#[test]
+fn block_which_is_put_somewhere_gets_the_room_it_needs() {
+    let mut blocks = [
+        block((600, 400), Some(p(1500, 0)), Right),
+        block(ASSUMED_SIZE, Some(p(1500, 400)), Right),
+    ];
+    // it did not fit, and the other one needs less than was kept for it
+    blocks[0].size = (600, 700);
+    blocks[1].size = (600, 300);
+    let rect = put(&[LAPTOP], &mut blocks, 0, p(-650, 30)).unwrap();
+    assert_eq!(rect, Rect::new(-600, 30, 600, 700));
+    assert_eq!((blocks[0].place, blocks[0].side), (Some(p(-600, 30)), Left));
+    assert_eq!(blocks.map(|block| block.room), [(600, 700), (600, 300)]);
+    assert_eq!(arrange(&[LAPTOP], &blocks)[0], rect);
+    assert_eq!(put(&[LAPTOP], &mut blocks, 2, p(0, 0)), None);
 }
 
 #[test]
