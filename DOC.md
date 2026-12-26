@@ -107,9 +107,10 @@ fractions. So far only macOS captures and emulates this. Other backends, and dev
 same scroll events as before.
 
 - Momentum is only created by the device with the touchpad. The other device never adds its own.
-- The sign says how the fingers move. Each device applies its own setting for natural scrolling.
+- The sign does not depend on natural scrolling, see `input-event/src/scroll.rs`. Each device applies its own setting.
 - When the pointer leaves, or a session ends for any other reason, the receiving device ends the gesture.
 - The rest of a gesture during which the pointer entered or left another device scrolls neither of them.
+- If a device never sends the beginning of its gestures, their phases are ignored and only the distance counts.
 - Events are only merged within a phase, and only if the sending device cannot keep up.
 
 Ordinary mouse wheels use a separate event, in units of a 120th of a notch.

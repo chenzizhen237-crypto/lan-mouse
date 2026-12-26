@@ -553,49 +553,100 @@ impl Held {
     }
 }
 
-/// Which side sees the current scroll gesture, including its momentum. That does
-/// not change if the capture starts or ends in between: the rest of it scrolls
-/// neither side then.
+/// Which side sees the fingers and the momentum of a scroll gesture. That does not
+/// change if the capture starts or ends in between: the rest scrolls neither side
+/// then. The two are separate, because the momentum of the previous gesture may end
+/// after the next one has begun.
+///
+/// `None` if there was no beginning. Some devices never send one, so whatever they
+/// send is treated like a wheel.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum Gesture {
-    #[default]
+pub(crate) struct Gesture {
+    fingers: Option<Owner>,
+    momentum: Option<Owner>,
+    /// where the fingers were lifted, momentum may follow
+    lifted: Option<Owner>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Owner {
     Local,
-    /// belongs to the capture of this generation
+    /// the capture of this generation
     Captured(u64),
-    /// began locally, but was cut off by a capture
-    Over,
+    /// neither side
+    Nobody,
 }
 
 /// where a scroll event goes
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Route {
     Local,
-    Peer,
+    /// with this phase
+    Peer(ScrollPhase),
     Nowhere,
 }
 
 impl Gesture {
     /// `capture` is the generation of the current capture, if there is one.
     pub(crate) fn route(&mut self, phase: ScrollPhase, capture: Option<u64>) -> Route {
-        let (current, route) = match capture {
-            Some(generation) => (Self::Captured(generation), Route::Peer),
-            None => (Self::Local, Route::Local),
+        use ScrollPhase::*;
+        let current = capture.map_or(Owner::Local, Owner::Captured);
+        let to_current = |phase| match capture {
+            Some(_) => Route::Peer(phase),
+            Option::None => Route::Local,
         };
-        if phase == ScrollPhase::None {
-            return route;
+        let part = match phase {
+            None => return to_current(None),
+            MayBegin | Began => {
+                self.fingers = Some(current);
+                &mut self.fingers
+            }
+            Changed | Ended | Cancelled => &mut self.fingers,
+            MomentumBegan => {
+                // goes on where the fingers were lifted, or nowhere
+                let lifted = self.lifted.take();
+                self.momentum = lifted.map(|owner| match owner == current {
+                    true => owner,
+                    false => Owner::Nobody,
+                });
+                &mut self.momentum
+            }
+            MomentumChanged | MomentumEnded => &mut self.momentum,
+        };
+        let Some(owner) = *part else {
+            return to_current(None);
+        };
+        if phase.ends() {
+            *part = Option::None;
         }
-        if phase.begins() {
-            *self = current;
+        if phase == Ended {
+            self.lifted = Some(owner);
         }
-        if *self == current {
-            return route;
+        if owner == current {
+            to_current(phase)
+        } else if owner == Owner::Local && phase.ends() {
+            // the local system saw the beginning, so it must see the end
+            Route::Local
+        } else {
+            Route::Nowhere
         }
-        // the local system saw the beginning, so it must see the end
-        if *self == Self::Local && phase.ends() {
-            *self = Self::Over;
-            return Route::Local;
+    }
+
+    /// Events were missed and the capture is over: what is left of a gesture which
+    /// did not belong to the local side must not scroll it.
+    pub(crate) fn interrupted(self) -> Self {
+        let nobody = |owner: Option<Owner>| {
+            owner
+                .filter(|&owner| owner != Owner::Local)
+                .map(|_| Owner::Nobody)
+        };
+        let (fingers, lifted) = (nobody(self.fingers), nobody(self.lifted));
+        Self {
+            fingers,
+            // its beginning may be among what was missed
+            momentum: nobody(self.momentum).or(lifted).or(fingers),
+            lifted: lifted.or(fingers),
         }
-        Route::Nowhere
     }
 }
 
@@ -867,68 +918,148 @@ mod tests {
         assert_eq!(f.gate.session(), None);
     }
 
-    /// `capture` for every phase, and where it goes
-    fn routes(events: &[(ScrollPhase, Option<u64>)]) -> Vec<Route> {
-        let mut gesture = Gesture::default();
-        events
-            .iter()
-            .map(|&(phase, capture)| gesture.route(phase, capture))
-            .collect()
+    /// Checks where each phase goes, with or without a capture.
+    fn check_routes(gesture: &mut Gesture, events: &[(ScrollPhase, Option<u64>, Route)]) {
+        for (i, &(phase, capture, route)) in events.iter().enumerate() {
+            assert_eq!(gesture.route(phase, capture), route, "event {i}: {phase:?}");
+        }
     }
+
+    const LOCAL: Option<u64> = None;
 
     #[test]
     fn momentum_does_not_scroll_the_local_side_after_a_capture() {
-        use ScrollPhase::*;
+        use {Route::*, ScrollPhase::*};
         let events = [
-            (MayBegin, Some(1)),
-            (Began, Some(1)),
-            (Changed, Some(1)),
-            (Ended, Some(1)),
-            (MomentumBegan, Some(1)),
-            (MomentumChanged, Option::None),
+            (MayBegin, Some(1), Peer(MayBegin)),
+            (Began, Some(1), Peer(Began)),
+            (Changed, Some(1), Peer(Changed)),
+            (Ended, Some(1), Peer(Ended)),
+            (MomentumBegan, Some(1), Peer(MomentumBegan)),
+            (MomentumChanged, LOCAL, Nowhere),
             // back on the peer, which has ended the gesture
-            (MomentumChanged, Some(2)),
-            (MomentumEnded, Option::None),
+            (MomentumChanged, Some(2), Nowhere),
+            (MomentumEnded, LOCAL, Nowhere),
             // a wheel is not affected
-            (None, Option::None),
-            (Began, Option::None),
-            (Changed, Option::None),
+            (None, LOCAL, Local),
+            (Began, LOCAL, Local),
+            (Changed, LOCAL, Local),
         ];
-        use Route::*;
-        assert_eq!(
-            routes(&events),
-            [
-                Peer, Peer, Peer, Peer, Peer, Nowhere, Nowhere, Nowhere, Local, Local, Local
-            ]
-        );
+        check_routes(&mut Gesture::default(), &events);
+        // left before the fingers were lifted, or before the momentum began
+        let events = [
+            (Began, Some(1), Peer(Began)),
+            (Changed, LOCAL, Nowhere),
+            (Ended, LOCAL, Nowhere),
+            (MomentumBegan, LOCAL, Nowhere),
+            (MomentumChanged, LOCAL, Nowhere),
+            (MomentumEnded, LOCAL, Nowhere),
+            (Began, Some(2), Peer(Began)),
+            (Ended, Some(2), Peer(Ended)),
+            (MomentumBegan, LOCAL, Nowhere),
+            (MomentumChanged, LOCAL, Nowhere),
+            (MomentumEnded, LOCAL, Nowhere),
+        ];
+        check_routes(&mut Gesture::default(), &events);
     }
 
     #[test]
     fn local_gesture_ends_locally_when_a_capture_begins() {
-        use ScrollPhase::*;
+        use {Route::*, ScrollPhase::*};
         let events = [
-            (Began, Option::None),
-            (Changed, Some(1)),
-            (None, Some(1)),
-            (Ended, Some(1)),
-            (MomentumBegan, Some(1)),
-            (MomentumChanged, Option::None),
-            (MomentumEnded, Option::None),
-            (Began, Option::None),
-            (Ended, Option::None),
-            (MomentumBegan, Option::None),
-            (MomentumChanged, Some(2)),
-            (MomentumEnded, Some(2)),
-            (Began, Some(2)),
+            (Began, LOCAL, Local),
+            (Changed, Some(1), Nowhere),
+            (None, Some(1), Peer(None)),
+            (Ended, Some(1), Local),
+            (MomentumBegan, Some(1), Nowhere),
+            (MomentumChanged, LOCAL, Nowhere),
+            (MomentumEnded, LOCAL, Nowhere),
+            (Began, LOCAL, Local),
+            (Ended, LOCAL, Local),
+            (MomentumBegan, LOCAL, Local),
+            (MomentumChanged, Some(2), Nowhere),
+            (MomentumEnded, Some(2), Local),
+            (Began, Some(2), Peer(Began)),
         ];
-        use Route::*;
-        assert_eq!(
-            routes(&events),
-            [
-                Local, Nowhere, Peer, Local, Nowhere, Nowhere, Nowhere, Local, Local, Local,
-                Nowhere, Local, Peer
-            ]
-        );
+        check_routes(&mut Gesture::default(), &events);
+    }
+
+    #[test]
+    fn old_momentum_may_end_after_the_next_gesture_began() {
+        use {Route::*, ScrollPhase::*};
+        let momentum = [
+            (Began, LOCAL, Local),
+            (Ended, LOCAL, Local),
+            (MomentumBegan, LOCAL, Local),
+        ];
+        for capture in [LOCAL, Some(1)] {
+            let route = |phase| match capture {
+                Some(_) => Peer(phase),
+                Option::None => Local,
+            };
+            // the end of the local momentum is always local
+            let end = (MomentumEnded, capture, Local);
+            let next = [Began, Changed, Ended, MomentumBegan, MomentumEnded]
+                .map(|phase| (phase, capture, route(phase)));
+            for position in 0..=3 {
+                let mut events = next.to_vec();
+                events.insert(position, end);
+                let events = [&momentum[..], &events].concat();
+                check_routes(&mut Gesture::default(), &events);
+            }
+            let touch = [
+                (MayBegin, capture, route(MayBegin)),
+                end,
+                (Cancelled, capture, route(Cancelled)),
+            ];
+            check_routes(&mut Gesture::default(), &[&momentum[..], &touch].concat());
+        }
+    }
+
+    #[test]
+    fn device_which_never_sends_a_beginning_always_scrolls() {
+        use {Route::*, ScrollPhase::*};
+        let phases = [Changed, Ended, MomentumChanged, MomentumEnded, Changed];
+        let mut gesture = Gesture::default();
+        for capture in [LOCAL, Some(1), LOCAL, Some(2), LOCAL] {
+            // without the phase, because the peer would wait for a beginning
+            let route = capture.map_or(Local, |_| Peer(None));
+            check_routes(&mut gesture, &phases.map(|phase| (phase, capture, route)));
+            // momentum, but no fingers
+            let phases = [MomentumBegan, MomentumChanged, MomentumEnded];
+            check_routes(&mut gesture, &phases.map(|phase| (phase, capture, route)));
+        }
+    }
+
+    #[test]
+    fn interrupted_gesture_does_not_scroll_the_local_side() {
+        use {Route::*, ScrollPhase::*};
+        let captured = [Began, Ended, MomentumBegan];
+        // how much was seen before, and what is seen afterwards
+        for (before, after) in [
+            (1, &[Changed, Ended, MomentumBegan, MomentumChanged][..]),
+            (1, &[MomentumChanged, MomentumEnded]),
+            (2, &[MomentumBegan, MomentumChanged, MomentumEnded]),
+            (2, &[MomentumChanged, MomentumEnded]),
+            (3, &[MomentumChanged, MomentumEnded]),
+        ] {
+            let mut gesture = Gesture::default();
+            for &phase in &captured[..before] {
+                gesture.route(phase, Some(1));
+            }
+            let mut gesture = gesture.interrupted();
+            for &phase in after {
+                assert_eq!(gesture.route(phase, LOCAL), Nowhere, "{before} {phase:?}");
+            }
+            check_routes(
+                &mut gesture,
+                &[(Began, LOCAL, Local), (Changed, LOCAL, Local)],
+            );
+        }
+        // a local one simply goes on
+        let mut gesture = Gesture::default();
+        gesture.route(Began, LOCAL);
+        assert_eq!(gesture.interrupted(), Gesture::default());
     }
 
     #[test]

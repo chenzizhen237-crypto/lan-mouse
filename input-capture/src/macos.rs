@@ -37,7 +37,7 @@ use std::{
     ffi::{CString, c_char},
     pin::Pin,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     task::{Context, Poll, ready},
@@ -112,14 +112,38 @@ struct InputCaptureState {
     producer: Producer,
 }
 
+/// What was left of a gesture when the last event tap was discarded, and when that
+/// was. Momentum may still be running when there is a new one.
+static INTERRUPTED: Mutex<Option<(u64, Gesture)>> = Mutex::new(None);
+
+/// longer than momentum is expected to last
+const MAX_MOMENTUM_MS: u64 = 5_000;
+
+impl Drop for InputCaptureState {
+    fn drop(&mut self) {
+        let gesture = self.gesture.interrupted();
+        *INTERRUPTED.lock().unwrap_or_else(PoisonError::into_inner) = Some((now_ms(), gesture));
+    }
+}
+
+fn resume_gesture(interrupted: Option<(u64, Gesture)>, now: u64) -> Gesture {
+    interrupted
+        .filter(|&(at, _)| now.saturating_sub(at) < MAX_MOMENTUM_MS)
+        .map_or_else(Gesture::default, |(_, gesture)| gesture)
+}
+
 impl InputCaptureState {
     fn new(producer: Producer) -> Result<Self, MacosCaptureCreationError> {
+        let interrupted = INTERRUPTED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         let mut res = Self {
             enter_position: None,
             bounds: Bounds::default(),
             modifier_state: Default::default(),
             held: Default::default(),
-            gesture: Default::default(),
+            gesture: resume_gesture(interrupted, now_ms()),
             producer,
         };
         res.update_bounds()?;
@@ -481,7 +505,7 @@ fn handle_tap_event(
         log::error!("CGEventTap disabled ({event_type:?}), releasing capture");
         // events were and will be missed, what is held is unknown now
         state.held = Default::default();
-        state.gesture = Default::default();
+        state.gesture = state.gesture.interrupted();
         gate.fail(Failure::TapDisabled);
         return CallbackResult::Keep;
     }
@@ -525,12 +549,13 @@ fn handle_tap_event(
 
     // whether the local system must not see this event
     let mut withhold = capturing;
-    if let [CaptureEvent::Input(Event::Pointer(PointerEvent::Scroll(scroll)))] = events[..] {
+    if let [CaptureEvent::Input(Event::Pointer(PointerEvent::Scroll(scroll)))] = &mut events[..] {
         let capture = session.map(|(generation, _)| generation);
         let route = state.gesture.route(scroll.phase, capture);
         withhold = route != Route::Local;
-        if route != Route::Peer {
-            events.clear();
+        match route {
+            Route::Peer(phase) => scroll.phase = phase,
+            Route::Local | Route::Nowhere => events.clear(),
         }
     }
     for event in &events {
@@ -1010,6 +1035,102 @@ bitflags! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core_graphics::event::ScrollEventUnit;
+
+    struct NoCursor;
+
+    impl Cursor for NoCursor {
+        fn hide(&self) {}
+        fn show(&self) {}
+    }
+
+    /// Calls the callback with events which only exist in memory. There is no tap, so
+    /// nothing is captured.
+    #[test]
+    fn scroll_events_go_where_their_gesture_began() {
+        const LOCAL: bool = false;
+        const CAPTURED: bool = true;
+        let gate = Gate::new(Box::new(NoCursor));
+        // a slow test must not release the capture
+        gate.renew(now_ms() + 60_000);
+        gate.set_open(Position::Left, true);
+        let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
+        let mut consumer = Consumer::new(rx);
+        let mut state = InputCaptureState {
+            enter_position: None,
+            bounds: Bounds::default(),
+            modifier_state: Default::default(),
+            held: Default::default(),
+            gesture: Default::default(),
+            producer: Producer::new(tx),
+        };
+        // phase of the fingers and of the momentum, whether there is a capture,
+        // whether the local system sees it, and what the peer gets
+        for (phase, momentum, capture, keep, sent) in [
+            (1, 0, LOCAL, true, None),
+            (2, 0, CAPTURED, false, None),
+            (4, 0, CAPTURED, true, None),
+            (1, 0, CAPTURED, false, Some(ScrollPhase::Began)),
+            (4, 0, CAPTURED, false, Some(ScrollPhase::Ended)),
+            (0, 1, CAPTURED, false, Some(ScrollPhase::MomentumBegan)),
+            (0, 2, LOCAL, false, None),
+            (0, 3, LOCAL, false, None),
+            // without a beginning
+            (2, 0, LOCAL, true, None),
+            (2, 0, CAPTURED, false, Some(ScrollPhase::None)),
+            // still going on when the tap is disabled
+            (1, 0, CAPTURED, false, Some(ScrollPhase::Began)),
+        ] {
+            match capture {
+                CAPTURED if gate.session().is_none() => {
+                    gate.grab(Position::Left, now_ms()).expect("grab");
+                }
+                LOCAL => {
+                    gate.release();
+                }
+                _ => {}
+            }
+            let source = CGEventSource::new(CGEventSourceStateID::Private).expect("event source");
+            let event = CGEvent::new_scroll_event(source, ScrollEventUnit::PIXEL, 1, 5, 0, 0)
+                .expect("scroll event");
+            event.set_integer_value_field(99, phase);
+            event.set_integer_value_field(123, momentum);
+            let result = handle_tap_event(&gate, &mut state, CGEventType::ScrollWheel, &event);
+            let step = (phase, momentum, capture);
+            assert_eq!(matches!(result, CallbackResult::Keep), keep, "{step:?}");
+
+            let mut received = vec![];
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            while let Poll::Ready(Some(Ok((_, event)))) = gate.poll(&mut cx, &mut consumer) {
+                if let CaptureEvent::Input(Event::Pointer(PointerEvent::Scroll(scroll))) = event {
+                    received.push(scroll.phase);
+                }
+            }
+            assert_eq!(received, Vec::from_iter(sent), "{step:?}");
+        }
+
+        // the next tap takes over what is left. Nothing else in the tests has a state.
+        let disabled =
+            CGEvent::new(CGEventSource::new(CGEventSourceStateID::Private).expect("event source"))
+                .expect("event");
+        handle_tap_event(
+            &gate,
+            &mut state,
+            CGEventType::TapDisabledByTimeout,
+            &disabled,
+        );
+        drop(state);
+        let interrupted = *INTERRUPTED.lock().unwrap();
+        let (at, _) = interrupted.expect("gesture");
+        for (ms, route) in [
+            (500, Route::Nowhere),
+            // it cannot be the same gesture anymore
+            (MAX_MOMENTUM_MS, Route::Local),
+        ] {
+            let mut gesture = resume_gesture(interrupted, at + ms);
+            assert_eq!(gesture.route(ScrollPhase::Changed, None), route);
+        }
+    }
 
     #[test]
     fn scrolling_keeps_its_fractions_and_phases() {

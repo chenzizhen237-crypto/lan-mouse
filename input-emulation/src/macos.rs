@@ -114,7 +114,11 @@ impl Screen for MacScreen<'_> {
 impl MacOSEmulation {
     pub(crate) fn new() -> Result<Self, MacOSEmulationCreationError> {
         request_macos_emulation_permissions()?;
+        Self::without_permissions()
+    }
 
+    /// Nothing it posts has an effect without the permissions.
+    fn without_permissions() -> Result<Self, MacOSEmulationCreationError> {
         let event_source = CGEventSource::new(CGEventSourceStateID::CombinedSessionState)
             .map_err(|_| MacOSEmulationCreationError::EventSourceCreation)?;
         let modifier_state = Rc::new(Cell::new(XMods::empty()));
@@ -240,7 +244,7 @@ fn scroll_event(
         let sum = value + *rest;
         *rest = sum.fract();
         let sum = sum as i32;
-        if natural { -sum } else { sum }
+        if natural { sum.saturating_neg() } else { sum }
     };
     let lines = |value: f32| f64::from(if natural { -value } else { value });
     let (x, y) = (whole(scroll.dx, &mut rest.0), whole(scroll.dy, &mut rest.1));
@@ -844,6 +848,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn huge_distances_keep_their_direction() {
+        for (dy, natural, points) in [
+            (f32::MIN, true, i32::MAX),
+            (f32::MIN, false, i32::MIN),
+            (f32::MAX, true, -i32::MAX),
+            (f32::MAX, false, i32::MAX),
+        ] {
+            let scroll = Scroll {
+                dy,
+                ..Default::default()
+            };
+            let fields = scroll_fields(scroll, natural, &mut (0., 0.));
+            assert_eq!(fields[1], f64::from(points), "{dy} {natural}");
+        }
+    }
+
+    /// Otherwise it would get events without phases and fractions.
+    #[test]
+    fn gestures_are_supported() {
+        let emulation = MacOSEmulation::without_permissions().expect("event source");
+        assert!(emulation.supports_gestures());
     }
 
     #[test]

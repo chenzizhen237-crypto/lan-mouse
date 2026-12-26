@@ -6,15 +6,25 @@ use crate::PointerEvent;
 /// wheel is [`PointerEvent::AxisDiscrete120`].
 ///
 /// Points and lines are the same distance in different units, each as precise as
-/// the system reports it. Both have the sign of [`PointerEvent::Axis`].
+/// the system reports it. Positive is up and to the left, as if a wheel was turned
+/// away from the user or tilted to the left, no matter whether the sending device
+/// uses natural scrolling. This is the opposite of [`PointerEvent::AxisDiscrete120`]
+/// on both axes.
+///
+/// A system which only has wheels can use three lines per notch and ten points per
+/// line. That is on Windows, where a notch is a `delta` of 120:
+///
+/// ```text
+/// WM_MOUSEWHEEL   (positive: away from the user)  lines_y =  delta / 40
+/// WM_MOUSEHWHEEL  (positive: to the right)        lines_x = -delta / 40
+/// ```
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Scroll {
     pub phase: ScrollPhase,
     /// in points, which are pixels on most systems
     pub dx: f32,
     pub dy: f32,
-    /// In lines, one notch of a wheel is three of them. A system which only has
-    /// wheels can use a 40th of the wheel delta and ten points per line.
+    /// in lines, one notch of a wheel is three of them
     pub lines_x: f32,
     pub lines_y: f32,
 }

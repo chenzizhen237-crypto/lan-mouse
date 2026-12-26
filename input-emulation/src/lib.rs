@@ -97,8 +97,50 @@ pub struct InputEmulation {
 struct Pressed {
     keys: HashSet<u32>,
     buttons: HashSet<u32>,
-    /// the latest phase of the scroll gesture, `None` if it is over
-    gesture: ScrollPhase,
+    gesture: Gesture,
+}
+
+/// What has begun of a scroll gesture. The momentum of the previous gesture may
+/// end after the fingers have begun the next one.
+#[derive(Default)]
+struct Gesture {
+    /// there has been a beginning, so this is not the rest of an older gesture
+    known: bool,
+    fingers: bool,
+    momentum: bool,
+}
+
+impl Gesture {
+    /// Returns whether an event belongs to something which has begun.
+    fn record(&mut self, phase: ScrollPhase) -> bool {
+        match phase {
+            ScrollPhase::None => true,
+            ScrollPhase::MayBegin | ScrollPhase::Began => {
+                (self.known, self.fingers) = (true, true);
+                true
+            }
+            ScrollPhase::Changed => self.fingers,
+            ScrollPhase::Ended | ScrollPhase::Cancelled => std::mem::take(&mut self.fingers),
+            ScrollPhase::MomentumBegan => {
+                self.momentum = self.known;
+                self.known
+            }
+            ScrollPhase::MomentumChanged => self.momentum,
+            ScrollPhase::MomentumEnded => std::mem::take(&mut self.momentum),
+        }
+    }
+
+    /// what ends everything which has begun
+    fn into_ends(self) -> impl Iterator<Item = Event> {
+        let momentum = self.momentum.then_some(ScrollPhase::MomentumEnded);
+        let fingers = self.fingers.then_some(ScrollPhase::Cancelled);
+        momentum.into_iter().chain(fingers).map(|phase| {
+            Event::Pointer(PointerEvent::Scroll(Scroll {
+                phase,
+                ..Default::default()
+            }))
+        })
+    }
 }
 
 impl Pressed {
@@ -114,7 +156,7 @@ impl Pressed {
                 (&mut self.buttons, button, state != 0)
             }
             Event::Pointer(PointerEvent::Scroll(Scroll { phase, .. })) => {
-                return self.record_scroll(phase);
+                return self.gesture.record(phase);
             }
             _ => return true,
         };
@@ -123,38 +165,6 @@ impl Pressed {
         } else {
             held.remove(&code)
         }
-    }
-
-    fn record_scroll(&mut self, phase: ScrollPhase) -> bool {
-        if phase == ScrollPhase::None {
-            return true;
-        }
-        if self.gesture == ScrollPhase::None && !phase.begins() {
-            return false;
-        }
-        self.gesture = match phase {
-            // nothing follows
-            ScrollPhase::Cancelled | ScrollPhase::MomentumEnded => ScrollPhase::None,
-            phase => phase,
-        };
-        true
-    }
-
-    /// what ends the scroll gesture
-    fn end_of_gesture(&self) -> Option<Event> {
-        let phase = match self.gesture {
-            ScrollPhase::MayBegin | ScrollPhase::Began | ScrollPhase::Changed => {
-                ScrollPhase::Cancelled
-            }
-            ScrollPhase::MomentumBegan | ScrollPhase::MomentumChanged => ScrollPhase::MomentumEnded,
-            // `Ended` without momentum so far
-            _ => return None,
-        };
-        let end = Scroll {
-            phase,
-            ..Default::default()
-        };
-        Some(Event::Pointer(PointerEvent::Scroll(end)))
     }
 
     /// Remove and return every key and button for which `is_held` is false.
@@ -167,7 +177,7 @@ impl Pressed {
         Self {
             keys: take(&mut self.keys),
             buttons: take(&mut self.buttons),
-            gesture: ScrollPhase::None,
+            gesture: Gesture::default(),
         }
     }
 
@@ -175,7 +185,6 @@ impl Pressed {
     fn into_releases(self) -> impl Iterator<Item = Event> {
         // which ones is nobody's business, this happens while typing
         let count = self.keys.len() + self.buttons.len();
-        let gesture = self.end_of_gesture();
         if count > 0 {
             log::warn!("releasing {count} keys or buttons which are still held");
         }
@@ -194,7 +203,7 @@ impl Pressed {
                 state: 0,
             })
         });
-        keys.chain(buttons).chain(gesture)
+        keys.chain(buttons).chain(self.gesture.into_ends())
     }
 }
 
@@ -512,6 +521,59 @@ mod tests {
                 let expected = phases.iter().map(|&phase| scroll(phase, 1.));
                 let expected = expected.chain(end.map(|end| scroll(end, 0.)));
                 assert_eq!(events, expected.collect::<Vec<_>>());
+            }
+        }
+    }
+
+    /// Whatever the order is and whenever the peer leaves.
+    #[tokio::test]
+    async fn old_momentum_may_end_after_the_next_gesture_began() {
+        use ScrollPhase::*;
+        let next = [
+            &[Began, Changed, Ended, MomentumBegan, MomentumChanged][..],
+            &[MayBegin, Cancelled],
+            &[MayBegin, Began, Changed, Ended],
+        ];
+        for next in next {
+            for position in 0..=next.len().min(3) {
+                let mut phases = vec![Began, Ended, MomentumBegan];
+                phases.extend(next);
+                phases.insert(3 + position, MomentumEnded);
+                for len in 0..=phases.len() {
+                    let (mut emulation, events) = emulation();
+                    emulation.create(0).await;
+                    for &phase in &phases[..len] {
+                        emulation.consume(scroll(phase, 1.), 0).await.unwrap();
+                    }
+                    emulation.destroy(0).await;
+                    let events = events.lock().unwrap();
+                    let seen: Vec<_> = events
+                        .iter()
+                        .filter_map(|event| match event {
+                            Event::Pointer(PointerEvent::Scroll(scroll)) => Some(scroll.phase),
+                            _ => Option::None,
+                        })
+                        .collect();
+                    let context = format!("{:?} -> {seen:?}", &phases[..len]);
+                    assert_eq!(seen[..len], phases[..len], "nothing is ignored: {context}");
+
+                    // everything which began ends once
+                    let (mut fingers, mut momentum) = (false, false);
+                    for phase in &seen {
+                        match phase {
+                            MayBegin | Began => fingers = true,
+                            Ended | Cancelled => {
+                                assert!(std::mem::take(&mut fingers), "{context}")
+                            }
+                            MomentumBegan => momentum = true,
+                            MomentumEnded => {
+                                assert!(std::mem::take(&mut momentum), "{context}")
+                            }
+                            _ => {}
+                        }
+                    }
+                    assert!(!fingers && !momentum, "{context}");
+                }
             }
         }
     }
