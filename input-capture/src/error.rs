@@ -61,6 +61,27 @@ pub enum CaptureError {
     #[cfg(target_os = "macos")]
     #[error("Event tap disabled")]
     EventTapDisabled,
+    #[cfg(target_os = "macos")]
+    #[error("permission to capture input was revoked")]
+    PermissionRevoked,
+}
+
+impl CaptureError {
+    /// the capture stopped working, but creating a new one may succeed
+    pub fn is_recoverable(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return matches!(self, CaptureError::EventTapDisabled);
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+
+    /// capturing is impossible until the user grants a permission again
+    pub fn permission_missing(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return matches!(self, CaptureError::PermissionRevoked);
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
 }
 
 #[derive(Debug, Error)]
@@ -85,6 +106,20 @@ pub enum CaptureCreationError {
 }
 
 impl CaptureCreationError {
+    /// capturing is impossible until the user grants a permission
+    pub fn permission_missing(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return matches!(
+            self,
+            CaptureCreationError::MacOS(
+                MacosCaptureCreationError::AccessibilityPermission
+                    | MacosCaptureCreationError::InputMonitoringPermission
+            )
+        );
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+
     /// request was intentionally denied by the user
     #[cfg(libei)]
     pub(crate) fn cancelled_by_user(&self) -> bool {

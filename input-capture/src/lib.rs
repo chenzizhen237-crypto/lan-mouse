@@ -14,6 +14,9 @@ use input_event::{Event, KeyboardEvent, scancode};
 
 pub use error::{CaptureCreationError, CaptureError, InputCaptureError};
 
+#[cfg(target_os = "macos")]
+pub use macos::report_captures_to;
+
 pub mod error;
 
 #[cfg(libei)]
@@ -31,6 +34,14 @@ mod windows;
 #[cfg(x11)]
 mod x11;
 
+// only macOS uses these so far, but they are tested everywhere
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod gate;
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod tap_health;
+
 /// fallback input capture (does not produce events)
 mod dummy;
 
@@ -42,6 +53,12 @@ pub enum CaptureEvent {
     Begin,
     /// input event coming from capture handle
     Input(Event),
+    /// the backend released the capture on its own, e.g. because the release
+    /// bind was pressed or the consumer was too slow
+    Released,
+    /// a position was crossed which is not open, see
+    /// [`InputCapture::set_open`]. Nothing is captured.
+    Crossed,
 }
 
 impl Display for CaptureEvent {
@@ -49,6 +66,8 @@ impl Display for CaptureEvent {
         match self {
             CaptureEvent::Begin => write!(f, "begin capture"),
             CaptureEvent::Input(e) => write!(f, "{e}"),
+            CaptureEvent::Released => write!(f, "capture released"),
+            CaptureEvent::Crossed => write!(f, "crossed closed position"),
         }
     }
 }
@@ -165,6 +184,7 @@ impl InputCapture {
         log::debug!("destroying capture {id} @ {pos}");
         let remaining = self.position_map.get_mut(&pos).expect("id vector");
         remaining.retain(|&i| i != id);
+        self.pending.retain(|&(h, _)| h != id);
 
         log::debug!("remaining ids @ {pos}: {remaining:?}");
         if remaining.is_empty() {
@@ -178,7 +198,33 @@ impl InputCapture {
     /// release mouse
     pub async fn release(&mut self) -> Result<(), CaptureError> {
         self.pressed_keys.clear();
+        self.pending.clear();
         self.capture.release().await
+    }
+
+    /// Tell the backend that the consumer of this stream is still making
+    /// progress. Backends which can lock the user out of their machine release
+    /// the capture and refuse new ones unless this is called at least every
+    /// few hundred milliseconds. Call it from the loop that consumes the events.
+    pub fn renew_lease(&mut self) {
+        self.capture.renew_lease();
+    }
+
+    /// Whether crossing the given position may capture input. Positions start
+    /// out closed, and closing one releases a capture there.
+    ///
+    /// Only the macOS backend supports this: it reports a
+    /// [`CaptureEvent::Crossed`] at a closed position. The others capture
+    /// regardless, so on [`CaptureEvent::Begin`] the consumer has to release
+    /// the capture itself.
+    pub fn set_open(&mut self, pos: Position, open: bool) {
+        self.capture.set_open(pos, open);
+    }
+
+    /// Keys which release the capture when held together, for backends which
+    /// can detect that without the consumer.
+    pub fn set_release_bind(&mut self, keys: &[scancode::Linux]) {
+        self.capture.set_release_bind(keys);
     }
 
     /// Drain and return every key the capture has forwarded as
@@ -261,6 +307,19 @@ impl Stream for InputCapture {
             self.update_pressed_keys(key, state);
         }
 
+        // not tied to a client, the handle is meaningless
+        if event == CaptureEvent::Released {
+            let handle = self.position_map.get(&pos).and_then(|ids| ids.first());
+            return Poll::Ready(Some(Ok((handle.copied().unwrap_or_default(), event))));
+        }
+
+        // about the position, not about a particular client there
+        if event == CaptureEvent::Crossed {
+            if let Some(&id) = self.position_map.get(&pos).and_then(|ids| ids.first()) {
+                return Poll::Ready(Some(Ok((id, event))));
+            }
+        }
+
         let len = self
             .position_map
             .get(&pos)
@@ -268,7 +327,11 @@ impl Stream for InputCapture {
             .unwrap_or(0);
 
         match len {
-            0 => Poll::Pending,
+            0 => {
+                // nobody is interested, look for the next event
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
             1 => Poll::Ready(Some(Ok((
                 self.position_map.get(&pos).expect("no id")[0],
                 event,
@@ -302,6 +365,15 @@ trait Capture: Stream<Item = Result<(Position, CaptureEvent), CaptureError>> + U
 
     /// destroy the input capture
     async fn terminate(&mut self) -> Result<(), CaptureError>;
+
+    /// see [`InputCapture::renew_lease`]
+    fn renew_lease(&mut self) {}
+
+    /// see [`InputCapture::set_open`]
+    fn set_open(&mut self, _pos: Position, _open: bool) {}
+
+    /// see [`InputCapture::set_release_bind`]
+    fn set_release_bind(&mut self, _keys: &[scancode::Linux]) {}
 }
 
 async fn create_backend(
@@ -354,7 +426,7 @@ async fn create(
                 log::info!("using capture backend: {backend}");
                 return Ok(b);
             }
-            Err(e) if e.cancelled_by_user() => return Err(e),
+            Err(e) if e.cancelled_by_user() || e.permission_missing() => return Err(e),
             Err(e) => log::warn!("{backend} input capture backend unavailable: {e}"),
         }
     }

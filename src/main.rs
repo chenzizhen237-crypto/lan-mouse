@@ -1,6 +1,8 @@
 use env_logger::Env;
 use input_capture::InputCaptureError;
 use input_emulation::InputEmulationError;
+#[cfg(target_os = "macos")]
+use lan_mouse::watchdog;
 use lan_mouse::{
     capture_test,
     config::{self, Command, Config, ConfigError},
@@ -57,15 +59,8 @@ fn run() -> Result<(), LanMouseError> {
             Command::TestEmulation(args) => run_async(emulation_test::run(config, args))?,
             Command::TestCapture(args) => run_async(capture_test::run(config, args))?,
             Command::Cli(cli_args) => run_async(lan_mouse_cli::run(cli_args))?,
-            Command::Daemon => {
-                // if daemon is specified we run the service
-                match run_async(run_service(config)) {
-                    Err(LanMouseError::Service(ServiceError::IpcListen(
-                        IpcListenerCreationError::AlreadyRunning,
-                    ))) => log::info!("service already running!"),
-                    r => r?,
-                }
-            }
+            // if daemon is specified we run the service
+            Command::Daemon => run_daemon(config)?,
         },
         None => {
             //  otherwise start the service as a child process and
@@ -95,18 +90,31 @@ fn run() -> Result<(), LanMouseError> {
                 res?;
             }
             #[cfg(not(feature = "gtk"))]
-            {
-                // run daemon if gtk is diabled
-                match run_async(run_service(config)) {
-                    Err(LanMouseError::Service(ServiceError::IpcListen(
-                        IpcListenerCreationError::AlreadyRunning,
-                    ))) => log::info!("service already running!"),
-                    r => r?,
-                }
-            }
+            // run daemon if gtk is diabled
+            run_daemon(config)?;
         }
     }
 
+    Ok(())
+}
+
+fn run_daemon(config: Config) -> Result<(), LanMouseError> {
+    #[cfg(target_os = "macos")]
+    if watchdog::is_supervisor() {
+        let started_by_gui = config.wait_for_window();
+        // the daemon itself reads and watches it
+        drop(config);
+        match watchdog::supervise(started_by_gui)? {
+            0 => return Ok(()),
+            code => process::exit(code),
+        }
+    }
+    match run_async(run_service(config)) {
+        Err(LanMouseError::Service(ServiceError::IpcListen(
+            IpcListenerCreationError::AlreadyRunning,
+        ))) => log::info!("service already running!"),
+        r => r?,
+    }
     Ok(())
 }
 
