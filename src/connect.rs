@@ -597,6 +597,16 @@ impl LanMouseConnection {
     /// Replace the connection to a client by one without a network, whose other
     /// end is returned. The peer supports everything, and has responded at `now`.
     pub(crate) fn replace(&self, handle: ClientHandle, now: Instant) -> ArcConn {
+        self.replace_with(handle, now, Capabilities::ALL)
+    }
+
+    /// The same with a peer which only supports this.
+    pub(crate) fn replace_with(
+        &self,
+        handle: ClientHandle,
+        now: Instant,
+        capabilities: Capabilities,
+    ) -> ArcConn {
         let shared = &self.shared;
         let (conn, other) = webrtc_util::conn::conn_pipe::pipe();
         let id = shared.next_attempt.get();
@@ -609,7 +619,7 @@ impl LanMouseConnection {
             fingerprint: "fingerprint".to_owned(),
             since: now,
             last_heard: Some(now),
-            capabilities: Capabilities::ALL,
+            capabilities,
         };
         shared.peers.borrow_mut().insert(handle, peer);
         shared.client_manager.set_active_addr(handle, Some(addr));

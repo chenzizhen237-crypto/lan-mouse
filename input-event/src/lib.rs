@@ -2,6 +2,9 @@ use std::fmt::{self, Debug, Display};
 
 pub mod error;
 pub mod scancode;
+mod scroll;
+
+pub use scroll::{Scroll, ScrollPhase};
 
 #[cfg(all(unix, feature = "libei", not(target_os = "macos")))]
 mod libei;
@@ -23,6 +26,8 @@ pub enum PointerEvent {
     Axis { time: u32, axis: u8, value: f64 },
     /// discrete axis event, scroll event for mice - 120 = one scroll tick
     AxisDiscrete120 { axis: u8, value: i32 },
+    /// both axes of a scroll event for touchpads, with the phase of the gesture
+    Scroll(Scroll),
 }
 
 /// `Debug` and `Display` do not tell which key it is or which modifiers are
@@ -78,6 +83,9 @@ impl Display for PointerEvent {
             } => write!(f, "scroll({axis}, {value})"),
             PointerEvent::AxisDiscrete120 { axis, value } => {
                 write!(f, "scroll-120 ({axis}, {value})")
+            }
+            PointerEvent::Scroll(Scroll { phase, dx, dy, .. }) => {
+                write!(f, "scroll({phase:?}, {dx}, {dy})")
             }
         }
     }

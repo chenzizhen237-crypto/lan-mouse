@@ -476,7 +476,7 @@ pub(crate) fn closed(session: u32, sequence: u32) -> Message {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use input_event::{BTN_LEFT, scancode};
+    use input_event::{BTN_LEFT, Scroll, ScrollPhase, scancode};
 
     const MS: Duration = Duration::from_millis(1);
     const ENTER: ProtoEvent = ProtoEvent::Enter(Position::Left);
@@ -892,6 +892,64 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn gesture(phase: ScrollPhase) -> Event {
+        Event::Pointer(PointerEvent::Scroll(Scroll {
+            phase,
+            dy: -3.,
+            lines_y: -0.375,
+            ..Default::default()
+        }))
+    }
+
+    #[test]
+    fn scroll_phases_arrive_once_and_in_order() {
+        use ScrollPhase::*;
+        let phases = [
+            MayBegin,
+            Began,
+            Changed,
+            Changed,
+            Ended,
+            MomentumBegan,
+            MomentumChanged,
+            MomentumChanged,
+            MomentumEnded,
+        ];
+        for seed in 0..20 {
+            let mut sim = Sim::new(&Direction::bad(seed), &Direction::bad(seed + 100));
+            sim.enter();
+            for phase in phases {
+                sim.input(gesture(phase));
+                sim.run(8);
+            }
+            sim.run(900);
+            let phases = phases.into_iter().map(|phase| input(gesture(phase)));
+            let expected: Vec<_> = [ENTER].into_iter().chain(phases).collect();
+            assert_eq!(sim.events(), expected, "seed {seed}");
+        }
+    }
+
+    /// The keys wait for all of the scrolling before them, but not longer than for
+    /// a single lost event.
+    #[test]
+    fn key_after_a_lot_of_lost_scrolling_is_not_late() {
+        const COUNT: usize = 36;
+        let mut sim = Sim::new(GOOD, GOOD);
+        sim.enter();
+        sim.run(50);
+        sim.set_down(true);
+        for _ in 0..COUNT {
+            sim.input(gesture(ScrollPhase::MomentumChanged));
+            sim.run(8);
+        }
+        sim.input(key(A, 1));
+        sim.set_down(false);
+        sim.run(150);
+        let events = sim.events();
+        assert_eq!(events.len(), 1 + COUNT + 1);
+        assert_eq!(events.last(), Some(&input(key(A, 1))));
     }
 
     #[test]

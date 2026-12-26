@@ -24,7 +24,7 @@ use std::{
 };
 
 use futures::task::AtomicWaker;
-use input_event::{Event, PointerEvent};
+use input_event::{Event, PointerEvent, ScrollPhase};
 use tokio::sync::mpsc::{Receiver, Sender};
 
 use crate::{CaptureEvent, Position};
@@ -342,6 +342,23 @@ impl Gate {
     }
 }
 
+/// Add `next` to the event before it, if nothing gets lost by that. Returns
+/// whether that is the case.
+fn merge(event: &mut PointerEvent, next: &CaptureEvent) -> bool {
+    let CaptureEvent::Input(Event::Pointer(next)) = next else {
+        return false;
+    };
+    match (event, next) {
+        (PointerEvent::Motion { dx, dy, .. }, PointerEvent::Motion { dx: x, dy: y, .. }) => {
+            *dx += x;
+            *dy += y;
+            true
+        }
+        (PointerEvent::Scroll(scroll), PointerEvent::Scroll(next)) => scroll.merge(next),
+        _ => false,
+    }
+}
+
 /// receiving half of the event queue
 pub(crate) struct Consumer {
     rx: Receiver<Queued>,
@@ -367,26 +384,19 @@ impl Consumer {
         }
     }
 
-    /// Add all motion directly following in the queue. It never waits for more,
-    /// so this only happens if the consumer was busy in the meantime.
+    /// Add all motion or scrolling directly following in the queue. It never waits
+    /// for more, so this only happens if the consumer was busy in the meantime.
     fn coalesce(&mut self, queued: &mut Queued) {
-        let CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { dx, dy, .. })) =
-            &mut queued.event
-        else {
+        let CaptureEvent::Input(Event::Pointer(event)) = &mut queued.event else {
             return;
         };
+        if !matches!(event, PointerEvent::Motion { .. } | PointerEvent::Scroll(_)) {
+            return;
+        }
         while let Ok(next) = self.rx.try_recv() {
-            match next.event {
-                CaptureEvent::Input(Event::Pointer(PointerEvent::Motion {
-                    dx: x, dy: y, ..
-                })) if next.generation == queued.generation => {
-                    *dx += x;
-                    *dy += y;
-                }
-                _ => {
-                    self.next = Some(next);
-                    break;
-                }
+            if next.generation != queued.generation || !merge(event, &next.event) {
+                self.next = Some(next);
+                break;
             }
         }
     }
@@ -405,8 +415,9 @@ impl Producer {
     }
 
     /// Queue an event without ever blocking. If the queue is full, motion is
-    /// coalesced and scrolling dropped. Losing anything else would leave the
-    /// peer in a wrong state, so the capture is released instead.
+    /// coalesced and scrolling dropped, except for the beginning and the end of a
+    /// gesture. Losing anything else would leave the peer in a wrong state, so
+    /// the capture is released instead.
     pub(crate) fn send(
         &mut self,
         gate: &Gate,
@@ -445,12 +456,14 @@ impl Producer {
             }
         }
 
-        let droppable = matches!(
-            event,
-            CaptureEvent::Input(Event::Pointer(
-                PointerEvent::Axis { .. } | PointerEvent::AxisDiscrete120 { .. }
-            ))
-        );
+        let droppable = match event {
+            CaptureEvent::Input(Event::Pointer(event)) => match event {
+                PointerEvent::Axis { .. } | PointerEvent::AxisDiscrete120 { .. } => true,
+                PointerEvent::Scroll(scroll) => scroll.phase.continues(),
+                _ => false,
+            },
+            _ => false,
+        };
         if self.tx.try_send(queue(event)).is_err() && !droppable && gate.release() {
             log::warn!("event queue full: releasing local input");
         }
@@ -540,10 +553,56 @@ impl Held {
     }
 }
 
+/// Which side sees the current scroll gesture, including its momentum. That does
+/// not change if the capture starts or ends in between: the rest of it scrolls
+/// neither side then.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Gesture {
+    #[default]
+    Local,
+    /// belongs to the capture of this generation
+    Captured(u64),
+    /// began locally, but was cut off by a capture
+    Over,
+}
+
+/// where a scroll event goes
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Route {
+    Local,
+    Peer,
+    Nowhere,
+}
+
+impl Gesture {
+    /// `capture` is the generation of the current capture, if there is one.
+    pub(crate) fn route(&mut self, phase: ScrollPhase, capture: Option<u64>) -> Route {
+        let (current, route) = match capture {
+            Some(generation) => (Self::Captured(generation), Route::Peer),
+            None => (Self::Local, Route::Local),
+        };
+        if phase == ScrollPhase::None {
+            return route;
+        }
+        if phase.begins() {
+            *self = current;
+        }
+        if *self == current {
+            return route;
+        }
+        // the local system saw the beginning, so it must see the end
+        if *self == Self::Local && phase.ends() {
+            *self = Self::Over;
+            return Route::Local;
+        }
+        Route::Nowhere
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use input_event::{BTN_LEFT, KeyboardEvent};
+    use input_event::{BTN_LEFT, KeyboardEvent, Scroll};
     use std::{
         sync::{Arc, atomic::AtomicI64},
         task::{Wake, Waker},
@@ -748,6 +807,128 @@ mod tests {
         assert_eq!(f.poll(), ready(motion(1.5, 2.0)));
         assert_eq!(f.poll(), ready(key(30, 0)));
         assert_eq!(f.poll(), Poll::Pending);
+    }
+
+    fn scroll(phase: ScrollPhase, dy: f32) -> CaptureEvent {
+        CaptureEvent::Input(Event::Pointer(PointerEvent::Scroll(Scroll {
+            phase,
+            dx: 0.,
+            dy,
+            lines_x: 0.,
+            lines_y: dy / 8.,
+        })))
+    }
+
+    #[test]
+    fn queued_scrolling_is_only_coalesced_within_a_phase() {
+        use ScrollPhase::*;
+        let mut f = Fixture::new(16);
+        f.gate.renew(0);
+        let generation = f.grab(1);
+        for event in [
+            scroll(Began, 1.),
+            scroll(Changed, 2.),
+            scroll(Changed, 3.),
+            key(30, 1),
+            scroll(Changed, 4.),
+            scroll(Ended, 0.),
+            scroll(MomentumBegan, 5.),
+            scroll(MomentumChanged, 6.),
+            scroll(MomentumChanged, 7.),
+            scroll(MomentumEnded, 0.),
+        ] {
+            f.send(generation, event);
+        }
+        for event in [
+            CaptureEvent::Begin,
+            scroll(Began, 1.),
+            scroll(Changed, 5.),
+            key(30, 1),
+            scroll(Changed, 4.),
+            scroll(Ended, 0.),
+            scroll(MomentumBegan, 5.),
+            scroll(MomentumChanged, 13.),
+            scroll(MomentumEnded, 0.),
+        ] {
+            assert_eq!(f.poll(), ready(event));
+        }
+        assert_eq!(f.poll(), Poll::Pending);
+    }
+
+    #[test]
+    fn full_queue_never_loses_the_end_of_a_gesture() {
+        let mut f = Fixture::new(1);
+        f.gate.renew(0);
+        let generation = f.grab(1);
+        f.send(generation, scroll(ScrollPhase::Changed, 1.));
+        assert!(f.gate.session().is_some());
+        // the peer ends the gesture when it is told about the release
+        f.send(generation, scroll(ScrollPhase::Ended, 0.));
+        assert_eq!(f.gate.session(), None);
+    }
+
+    /// `capture` for every phase, and where it goes
+    fn routes(events: &[(ScrollPhase, Option<u64>)]) -> Vec<Route> {
+        let mut gesture = Gesture::default();
+        events
+            .iter()
+            .map(|&(phase, capture)| gesture.route(phase, capture))
+            .collect()
+    }
+
+    #[test]
+    fn momentum_does_not_scroll_the_local_side_after_a_capture() {
+        use ScrollPhase::*;
+        let events = [
+            (MayBegin, Some(1)),
+            (Began, Some(1)),
+            (Changed, Some(1)),
+            (Ended, Some(1)),
+            (MomentumBegan, Some(1)),
+            (MomentumChanged, Option::None),
+            // back on the peer, which has ended the gesture
+            (MomentumChanged, Some(2)),
+            (MomentumEnded, Option::None),
+            // a wheel is not affected
+            (None, Option::None),
+            (Began, Option::None),
+            (Changed, Option::None),
+        ];
+        use Route::*;
+        assert_eq!(
+            routes(&events),
+            [
+                Peer, Peer, Peer, Peer, Peer, Nowhere, Nowhere, Nowhere, Local, Local, Local
+            ]
+        );
+    }
+
+    #[test]
+    fn local_gesture_ends_locally_when_a_capture_begins() {
+        use ScrollPhase::*;
+        let events = [
+            (Began, Option::None),
+            (Changed, Some(1)),
+            (None, Some(1)),
+            (Ended, Some(1)),
+            (MomentumBegan, Some(1)),
+            (MomentumChanged, Option::None),
+            (MomentumEnded, Option::None),
+            (Began, Option::None),
+            (Ended, Option::None),
+            (MomentumBegan, Option::None),
+            (MomentumChanged, Some(2)),
+            (MomentumEnded, Some(2)),
+            (Began, Some(2)),
+        ];
+        use Route::*;
+        assert_eq!(
+            routes(&events),
+            [
+                Local, Nowhere, Peer, Local, Nowhere, Nowhere, Nowhere, Local, Local, Local,
+                Nowhere, Local, Peer
+            ]
+        );
     }
 
     #[test]

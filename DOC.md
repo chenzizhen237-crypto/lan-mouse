@@ -100,6 +100,20 @@ enters the other device and ends when it leaves.
 
 See `lan-mouse-proto/src/message.rs` for the format and `src/session.rs` for both ends.
 
+## Touchpad Gestures
+Scrolling with a touchpad consists of a gesture, which begins, changes and ends, and of the momentum after it. If both
+devices support it, each scroll event contains its phase and its distance on both axes, in points and in lines with
+fractions. So far only macOS captures and emulates this. Other backends, and devices without this capability, get the
+same scroll events as before.
+
+- Momentum is only created by the device with the touchpad. The other device never adds its own.
+- The sign says how the fingers move. Each device applies its own setting for natural scrolling.
+- When the pointer leaves, or a session ends for any other reason, the receiving device ends the gesture.
+- The rest of a gesture during which the pointer entered or left another device scrolls neither of them.
+- Events are only merged within a phase, and only if the sending device cannot keep up.
+
+Ordinary mouse wheels use a separate event, in units of a 120th of a notch.
+
 ## Smooth Motion
 On a wireless network, events often arrive in bursts. Frames contain the time when they were sent, so the receiving device
 can spread a burst over a few steps of 8ms instead of letting the pointer jump. Motion which arrives in time is not

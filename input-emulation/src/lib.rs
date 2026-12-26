@@ -5,7 +5,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use input_event::{Event, KeyboardEvent, PointerEvent};
+use input_event::{Event, KeyboardEvent, PointerEvent, Scroll, ScrollPhase};
 
 pub use self::error::{EmulationCreationError, EmulationError, InputEmulationError};
 
@@ -88,7 +88,8 @@ pub struct InputEmulation {
     pressed: HashMap<EmulationHandle, Pressed>,
 }
 
-/// Keys and pointer buttons a peer currently holds down on this device.
+/// Keys and pointer buttons a peer currently holds down on this device, and its
+/// scroll gesture.
 ///
 /// Everything recorded here is released when the peer leaves, so input
 /// pressed remotely cannot stay held after control returns to the peer.
@@ -96,11 +97,14 @@ pub struct InputEmulation {
 struct Pressed {
     keys: HashSet<u32>,
     buttons: HashSet<u32>,
+    /// the latest phase of the scroll gesture, `None` if it is over
+    gesture: ScrollPhase,
 }
 
 impl Pressed {
     /// Records a key or button transition and returns whether it changes the
-    /// held state, filtering duplicate presses and releases. Other events pass.
+    /// held state, filtering duplicate presses and releases, and the rest of a
+    /// scroll gesture which was ended here. Other events pass.
     fn record(&mut self, event: &Event) -> bool {
         let (held, code, pressed) = match *event {
             Event::Keyboard(KeyboardEvent::Key { key, state, .. }) => {
@@ -108,6 +112,9 @@ impl Pressed {
             }
             Event::Pointer(PointerEvent::Button { button, state, .. }) => {
                 (&mut self.buttons, button, state != 0)
+            }
+            Event::Pointer(PointerEvent::Scroll(Scroll { phase, .. })) => {
+                return self.record_scroll(phase);
             }
             _ => return true,
         };
@@ -118,7 +125,39 @@ impl Pressed {
         }
     }
 
-    /// Remove and return everything for which `is_held` is false.
+    fn record_scroll(&mut self, phase: ScrollPhase) -> bool {
+        if phase == ScrollPhase::None {
+            return true;
+        }
+        if self.gesture == ScrollPhase::None && !phase.begins() {
+            return false;
+        }
+        self.gesture = match phase {
+            // nothing follows
+            ScrollPhase::Cancelled | ScrollPhase::MomentumEnded => ScrollPhase::None,
+            phase => phase,
+        };
+        true
+    }
+
+    /// what ends the scroll gesture
+    fn end_of_gesture(&self) -> Option<Event> {
+        let phase = match self.gesture {
+            ScrollPhase::MayBegin | ScrollPhase::Began | ScrollPhase::Changed => {
+                ScrollPhase::Cancelled
+            }
+            ScrollPhase::MomentumBegan | ScrollPhase::MomentumChanged => ScrollPhase::MomentumEnded,
+            // `Ended` without momentum so far
+            _ => return None,
+        };
+        let end = Scroll {
+            phase,
+            ..Default::default()
+        };
+        Some(Event::Pointer(PointerEvent::Scroll(end)))
+    }
+
+    /// Remove and return every key and button for which `is_held` is false.
     fn take_except(&mut self, is_held: impl Fn(u32) -> bool) -> Self {
         let take = |codes: &mut HashSet<u32>| {
             let (held, rest) = codes.iter().partition(|&&code| is_held(code));
@@ -128,13 +167,15 @@ impl Pressed {
         Self {
             keys: take(&mut self.keys),
             buttons: take(&mut self.buttons),
+            gesture: ScrollPhase::None,
         }
     }
 
-    /// Release events for everything held.
+    /// Release events for everything held, and the end of the scroll gesture.
     fn into_releases(self) -> impl Iterator<Item = Event> {
         // which ones is nobody's business, this happens while typing
         let count = self.keys.len() + self.buttons.len();
+        let gesture = self.end_of_gesture();
         if count > 0 {
             log::warn!("releasing {count} keys or buttons which are still held");
         }
@@ -153,7 +194,7 @@ impl Pressed {
                 state: 0,
             })
         });
-        keys.chain(buttons)
+        keys.chain(buttons).chain(gesture)
     }
 }
 
@@ -246,9 +287,26 @@ impl InputEmulation {
             .get_mut(&handle)
             .is_some_and(|pressed| pressed.record(&event));
         if forward {
-            self.emulation.consume(event, handle).await?;
+            self.emulate(event, handle).await?;
         }
         Ok(())
+    }
+
+    async fn emulate(
+        &mut self,
+        event: Event,
+        handle: EmulationHandle,
+    ) -> Result<(), EmulationError> {
+        match event {
+            Event::Pointer(PointerEvent::Scroll(scroll)) if !self.emulation.supports_gestures() => {
+                for axis in scroll.into_axis_events() {
+                    let event = Event::Pointer(axis);
+                    self.emulation.consume(event, handle).await?;
+                }
+                Ok(())
+            }
+            event => self.emulation.consume(event, handle).await,
+        }
     }
 
     pub async fn create(&mut self, handle: EmulationHandle) -> bool {
@@ -276,11 +334,12 @@ impl InputEmulation {
         self.emulation.terminate().await
     }
 
-    /// Releases every key and pointer button the peer still holds down.
+    /// Releases every key and pointer button the peer still holds down, and ends
+    /// its scroll gesture.
     async fn release_pressed(&mut self, handle: EmulationHandle) -> Result<(), EmulationError> {
         if let Some(pressed) = self.pressed.get_mut(&handle) {
             for event in std::mem::take(pressed).into_releases() {
-                self.emulation.consume(event, handle).await?;
+                self.emulate(event, handle).await?;
             }
         }
 
@@ -334,6 +393,12 @@ trait Emulation: Send {
     async fn destroy(&mut self, handle: EmulationHandle);
     async fn terminate(&mut self);
 
+    /// Whether this handles [`PointerEvent::Scroll`]. Otherwise it is replaced by
+    /// [`PointerEvent::Axis`].
+    fn supports_gestures(&self) -> bool {
+        false
+    }
+
     /// see [`InputEmulation::resync`]
     fn resync(&mut self) {}
 }
@@ -345,7 +410,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[derive(Clone, Default)]
-    struct Recorder(Arc<Mutex<Vec<Event>>>);
+    struct Recorder(Arc<Mutex<Vec<Event>>>, bool);
 
     #[async_trait]
     impl Emulation for Recorder {
@@ -360,6 +425,9 @@ mod tests {
         async fn create(&mut self, _: EmulationHandle) {}
         async fn destroy(&mut self, _: EmulationHandle) {}
         async fn terminate(&mut self) {}
+        fn supports_gestures(&self) -> bool {
+            self.1
+        }
     }
 
     fn button(state: u32) -> Event {
@@ -371,7 +439,11 @@ mod tests {
     }
 
     fn emulation() -> (InputEmulation, Arc<Mutex<Vec<Event>>>) {
-        let recorder = Recorder::default();
+        emulation_with(true)
+    }
+
+    fn emulation_with(gestures: bool) -> (InputEmulation, Arc<Mutex<Vec<Event>>>) {
+        let recorder = Recorder(Default::default(), gestures);
         let events = recorder.0.clone();
         let emulation = InputEmulation {
             emulation: Box::new(recorder),
@@ -398,6 +470,102 @@ mod tests {
         emulation.consume(button(1), 0).await.unwrap();
         emulation.destroy(0).await;
         assert_eq!(buttons(&events), [button(1), button(0)]);
+    }
+
+    fn scroll(phase: ScrollPhase, dy: f32) -> Event {
+        Event::Pointer(PointerEvent::Scroll(Scroll {
+            phase,
+            dy,
+            ..Default::default()
+        }))
+    }
+
+    #[tokio::test]
+    async fn scroll_gesture_ends_when_the_peer_leaves() {
+        use ScrollPhase::*;
+        for (phases, end) in [
+            (&[MayBegin][..], Some(Cancelled)),
+            (&[Began], Some(Cancelled)),
+            (&[Began, Changed], Some(Cancelled)),
+            (&[Began, Ended], Option::None),
+            (&[Began, Ended, MomentumBegan], Some(MomentumEnded)),
+            (
+                &[Began, Ended, MomentumBegan, MomentumChanged],
+                Some(MomentumEnded),
+            ),
+            (&[Began, Ended, MomentumBegan, MomentumEnded], Option::None),
+            (&[MayBegin, Cancelled], Option::None),
+            (&[None], Option::None),
+        ] {
+            for terminate in [false, true] {
+                let (mut emulation, events) = emulation();
+                emulation.create(0).await;
+                for &phase in phases {
+                    emulation.consume(scroll(phase, 1.), 0).await.unwrap();
+                }
+                match terminate {
+                    true => emulation.terminate().await,
+                    false => emulation.destroy(0).await,
+                }
+                let mut events = events.lock().unwrap().clone();
+                events.retain(|e| matches!(e, Event::Pointer(_)));
+                let expected = phases.iter().map(|&phase| scroll(phase, 1.));
+                let expected = expected.chain(end.map(|end| scroll(end, 0.)));
+                assert_eq!(events, expected.collect::<Vec<_>>());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn rest_of_a_gesture_is_ignored_after_it_was_ended() {
+        use ScrollPhase::*;
+        let (mut emulation, events) = emulation();
+        emulation.create(0).await;
+        emulation.consume(scroll(Began, 1.), 0).await.unwrap();
+        // the peer did not respond for a while
+        emulation.destroy(0).await;
+        emulation.create(0).await;
+        events.lock().unwrap().clear();
+        for phase in [
+            Changed,
+            Ended,
+            MomentumBegan,
+            MomentumChanged,
+            MomentumEnded,
+        ] {
+            emulation.consume(scroll(phase, 1.), 0).await.unwrap();
+        }
+        assert_eq!(*events.lock().unwrap(), []);
+        for phase in [None, Began, Changed] {
+            emulation.consume(scroll(phase, 1.), 0).await.unwrap();
+        }
+        assert_eq!(events.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn backends_without_gestures_scroll_as_before() {
+        use ScrollPhase::*;
+        let (mut emulation, events) = emulation_with(false);
+        emulation.create(0).await;
+        for (phase, dy) in [
+            (Began, 0.),
+            (Changed, -7.),
+            (Ended, 0.),
+            (MomentumBegan, 3.),
+        ] {
+            emulation.consume(scroll(phase, dy), 0).await.unwrap();
+        }
+        emulation.destroy(0).await;
+        let mut events = events.lock().unwrap().clone();
+        events.retain(|e| matches!(e, Event::Pointer(_)));
+        let axis = |value| {
+            Event::Pointer(PointerEvent::Axis {
+                time: 0,
+                axis: 0,
+                value,
+            })
+        };
+        assert_eq!(events, [axis(-7.), axis(3.)]);
     }
 
     #[tokio::test]

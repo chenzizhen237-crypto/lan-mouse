@@ -116,6 +116,8 @@ impl Emulation for DesktopPortalEmulation {
                             .await?;
                     }
                 }
+                // see `supports_gestures`
+                PointerEvent::Scroll(_) => {}
                 PointerEvent::Axis {
                     time: _,
                     axis,

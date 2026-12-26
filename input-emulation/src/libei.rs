@@ -239,6 +239,8 @@ impl Emulation for LibeiEmulation {
                         d.frame(self.conn.serial(), now);
                     }
                 }
+                // see `supports_gestures`
+                PointerEvent::Scroll(_) => {}
                 PointerEvent::Axis {
                     time: _,
                     axis,

@@ -14,13 +14,13 @@ use core_foundation_sys::preferences::{
 };
 use core_graphics::display::{CGDisplay, CGPoint};
 use core_graphics::event::{
-    CGEvent, CGEventFlags, CGEventTapLocation, CGEventType, CGKeyCode, CGMouseButton, EventField,
-    ScrollEventUnit,
+    CGEvent, CGEventField, CGEventFlags, CGEventTapLocation, CGEventType, CGKeyCode, CGMouseButton,
+    EventField, ScrollEventUnit,
 };
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use input_event::{
     BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, KeyboardEvent, PointerEvent,
-    scancode,
+    Scroll, ScrollPhase, scancode,
 };
 use keycode::{KeyMap, KeyMapping};
 use std::cell::Cell;
@@ -57,6 +57,8 @@ pub(crate) struct MacOSEmulation {
     natural_scroll_key: CFString,
     /// accumulates high-resolution scroll into whole lines
     scroll_accumulator: Scroll120Accumulator,
+    /// see [`scroll_event`]
+    scroll_rest: (f32, f32),
 }
 
 /// Maps an evdev button code to the CGEventType used for drag events.
@@ -132,6 +134,7 @@ impl MacOSEmulation {
             modifier_state,
             natural_scroll_key: CFString::new("com.apple.swipescrolldirection"),
             scroll_accumulator: Scroll120Accumulator::new(120 / LINES_PER_STEP),
+            scroll_rest: (0., 0.),
         })
     }
 }
@@ -202,6 +205,68 @@ const MAC_KEY_LEFT: u16 = 0x7B;
 const MAC_KEY_RIGHT: u16 = 0x7C;
 const MAC_KEY_DOWN: u16 = 0x7D;
 const MAC_KEY_UP: u16 = 0x7E;
+
+/// Creates the event a touchpad of this device would cause.
+///
+/// Apps scroll by the whole points (`NSEvent.scrollingDeltaY`) or by the lines
+/// (`NSEvent.deltaY`), which have a fraction. `rest` are the fractions of points
+/// which were not scrolled yet, a Mac does not send any.
+fn scroll_event(
+    source: CGEventSource,
+    scroll: Scroll,
+    natural: bool,
+    rest: &mut (f32, f32),
+) -> Option<CGEvent> {
+    // CGEventTypes.h, except for the last one: `isDirectionInvertedFromDevice`
+    const SCROLL_PHASE: CGEventField = 99;
+    const MOMENTUM_PHASE: CGEventField = 123;
+    const DIRECTION_INVERTED_FROM_DEVICE: CGEventField = 137;
+    // `CGScrollPhase` and `CGMomentumScrollPhase`
+    let (phase, momentum) = match scroll.phase {
+        ScrollPhase::None => (0, 0),
+        ScrollPhase::Began => (1, 0),
+        ScrollPhase::Changed => (2, 0),
+        ScrollPhase::Ended => (4, 0),
+        ScrollPhase::Cancelled => (8, 0),
+        ScrollPhase::MayBegin => (128, 0),
+        ScrollPhase::MomentumBegan => (0, 1),
+        ScrollPhase::MomentumChanged => (0, 2),
+        ScrollPhase::MomentumEnded => (0, 3),
+    };
+    if scroll.phase.begins() {
+        *rest = (0., 0.);
+    }
+    let whole = |value: f32, rest: &mut f32| {
+        let sum = value + *rest;
+        *rest = sum.fract();
+        let sum = sum as i32;
+        if natural { -sum } else { sum }
+    };
+    let lines = |value: f32| f64::from(if natural { -value } else { value });
+    let (x, y) = (whole(scroll.dx, &mut rest.0), whole(scroll.dy, &mut rest.1));
+    // also sets the lines, but only to a tenth of the whole points
+    let event = CGEvent::new_scroll_event(source, ScrollEventUnit::PIXEL, 2, y, x, 0).ok()?;
+    for (field, value) in [
+        (
+            EventField::SCROLL_WHEEL_EVENT_FIXED_POINT_DELTA_AXIS_1,
+            lines(scroll.lines_y),
+        ),
+        (
+            EventField::SCROLL_WHEEL_EVENT_FIXED_POINT_DELTA_AXIS_2,
+            lines(scroll.lines_x),
+        ),
+    ] {
+        event.set_double_value_field(field, value);
+    }
+    for (field, value) in [
+        (SCROLL_PHASE, phase),
+        (MOMENTUM_PHASE, momentum),
+        (DIRECTION_INVERTED_FROM_DEVICE, natural.into()),
+    ] {
+        event.set_integer_value_field(field, value);
+    }
+    Some(event)
+}
 
 fn is_arrow_key(key: u16) -> bool {
     matches!(
@@ -497,6 +562,18 @@ impl Emulation for MacOSEmulation {
                         };
                         event.post(CGEventTapLocation::HID);
                     }
+                    PointerEvent::Scroll(scroll) => {
+                        let event = scroll_event(
+                            self.event_source.clone(),
+                            scroll,
+                            natural_scroll_enabled(&self.natural_scroll_key),
+                            &mut self.scroll_rest,
+                        );
+                        match event {
+                            Some(event) => event.post(CGEventTapLocation::HID),
+                            None => log::warn!("scroll event creation failed!"),
+                        }
+                    }
                     PointerEvent::AxisDiscrete120 { axis, value } => {
                         let value = if natural_scroll_enabled(&self.natural_scroll_key) {
                             value
@@ -611,6 +688,10 @@ impl Emulation for MacOSEmulation {
         self.key_repeat.release();
     }
 
+    fn supports_gestures(&self) -> bool {
+        true
+    }
+
     fn resync(&mut self) {
         self.cursor.resync();
     }
@@ -718,6 +799,71 @@ bitflags! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// the fields of an event which is created, but not posted
+    fn scroll_fields(scroll: Scroll, natural: bool, rest: &mut (f32, f32)) -> [f64; 8] {
+        let source = CGEventSource::new(CGEventSourceStateID::Private).expect("event source");
+        let event = scroll_event(source, scroll, natural, rest).expect("scroll event");
+        [88, 96, 97, 93, 94, 99, 123, 137].map(|field| event.get_double_value_field(field))
+    }
+
+    #[test]
+    fn scroll_events_have_fractions_and_phases() {
+        let rest = &mut (0., 0.);
+        for (phase, cg_phase, cg_momentum) in [
+            (ScrollPhase::None, 0., 0.),
+            (ScrollPhase::MayBegin, 128., 0.),
+            (ScrollPhase::Began, 1., 0.),
+            (ScrollPhase::Changed, 2., 0.),
+            (ScrollPhase::Ended, 4., 0.),
+            (ScrollPhase::Cancelled, 8., 0.),
+            (ScrollPhase::MomentumBegan, 0., 1.),
+            (ScrollPhase::MomentumChanged, 0., 2.),
+            (ScrollPhase::MomentumEnded, 0., 3.),
+        ] {
+            let scroll = Scroll {
+                phase,
+                dx: 3.,
+                dy: -7.,
+                lines_x: 0.25,
+                lines_y: -1. / 65536.,
+            };
+            for (natural, sign, inverted) in [(false, 1., 0.), (true, -1., 1.)] {
+                assert_eq!(
+                    scroll_fields(scroll, natural, rest),
+                    [
+                        1.,
+                        -7. * sign,
+                        3. * sign,
+                        -sign / 65536.,
+                        0.25 * sign,
+                        cg_phase,
+                        cg_momentum,
+                        inverted
+                    ]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fractions_of_points_add_up_within_a_gesture() {
+        let rest = &mut (0., 0.);
+        let mut points = |phase, dy| {
+            let scroll = Scroll {
+                phase,
+                dy,
+                ..Default::default()
+            };
+            scroll_fields(scroll, false, rest)[1]
+        };
+        assert_eq!(points(ScrollPhase::Began, 0.75), 0.);
+        assert_eq!(points(ScrollPhase::Changed, 0.75), 1.);
+        assert_eq!(points(ScrollPhase::Changed, 0.5), 1.);
+        assert_eq!(points(ScrollPhase::Changed, -0.75), 0.);
+        assert_eq!(points(ScrollPhase::Began, -0.25), 0.);
+        assert_eq!(points(ScrollPhase::Changed, -0.75), -1.);
+    }
 
     #[test]
     fn function_keys_are_recognized() {

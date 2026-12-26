@@ -221,6 +221,8 @@ impl VirtualInput {
                         self.pointer.axis_source(AxisSource::Wheel);
                         self.pointer.frame();
                     }
+                    // see `supports_gestures`
+                    PointerEvent::Scroll(_) => {}
                 }
                 self.pointer.frame();
             }

@@ -49,6 +49,9 @@
 //! or a time limit. So a version which wants to stop using sessions has to
 //! connect again, otherwise its user captures input which has no effect.
 //!
+//! With [`Capabilities::SCROLL`], frames may contain scrolling with the phase of the
+//! gesture. Without it, only the older scroll events are sent.
+//!
 //! New kinds of events can be added to [`ProtoEvent`] and sent in frames, if
 //! there is another capability for them.
 
@@ -81,8 +84,10 @@ impl Capabilities {
     pub const NONE: Self = Self(0);
     /// [`Message::Frame`], [`Message::Received`] and [`Message::Held`]
     pub const SESSIONS: Self = Self(1 << 1);
+    /// [`PointerEvent::Scroll`](input_event::PointerEvent::Scroll) in a [`Frame`]
+    pub const SCROLL: Self = Self(1 << 2);
     /// everything this version supports
-    pub const ALL: Self = Self(Self::SESSIONS.0);
+    pub const ALL: Self = Self(Self::SESSIONS.0 | Self::SCROLL.0);
 
     pub fn contains(self, other: Self) -> bool {
         self & other == other
@@ -450,6 +455,10 @@ mod tests {
             (
                 hello(Capabilities::SESSIONS),
                 [&old_hello[..], b"LM", &[0, 2]].concat(),
+            ),
+            (
+                hello(Capabilities::ALL),
+                [&old_hello[..], b"LM", &[0, 6]].concat(),
             ),
             (Message::Frame(frame(None)), header.clone()),
             (

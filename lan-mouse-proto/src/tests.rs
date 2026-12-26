@@ -58,6 +58,19 @@ fn golden() -> Vec<(ProtoEvent, Vec<u8>)> {
             vec![3, 0, 0xff, 0xff, 0xff, 0x88],
         ),
         (
+            pointer(PointerEvent::Scroll(Scroll {
+                phase: ScrollPhase::MomentumBegan,
+                dx: 1.0,
+                dy: -7.0,
+                lines_x: 0.5,
+                // the smallest fraction macOS reports
+                lines_y: -1.0 / 65536.0,
+            })),
+            vec![
+                12, 6, 0x3f, 0x80, 0, 0, 0xc0, 0xe0, 0, 0, 0x3f, 0, 0, 0, 0xb7, 0x80, 0, 0,
+            ],
+        ),
+        (
             keyboard(KeyboardEvent::Key {
                 time: 4,
                 key: 30,
@@ -178,6 +191,26 @@ fn round_trip_preserves_float_bits() {
 }
 
 #[test]
+fn rejects_scrolling_which_is_not_finite() {
+    for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        for i in 0..4 {
+            let mut values = [0.; 4];
+            values[i] = value;
+            let [dx, dy, lines_x, lines_y] = values;
+            let scroll = PointerEvent::Scroll(Scroll {
+                phase: ScrollPhase::Changed,
+                dx,
+                dy,
+                lines_x,
+                lines_y,
+            });
+            let result = decode(&encode(pointer(scroll)));
+            assert!(matches!(result, Err(ProtocolError::NotFinite)), "{i}");
+        }
+    }
+}
+
+#[test]
 fn rejects_values_which_are_not_finite() {
     for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         for event in [
@@ -204,9 +237,36 @@ fn rejects_values_which_are_not_finite() {
 }
 
 #[test]
+fn scroll_phases_match_wire_format() {
+    let phases = [
+        ScrollPhase::None,
+        ScrollPhase::MayBegin,
+        ScrollPhase::Began,
+        ScrollPhase::Changed,
+        ScrollPhase::Ended,
+        ScrollPhase::Cancelled,
+        ScrollPhase::MomentumBegan,
+        ScrollPhase::MomentumChanged,
+        ScrollPhase::MomentumEnded,
+    ];
+    for (byte, phase) in (0..).zip(phases) {
+        let scroll = pointer(PointerEvent::Scroll(Scroll {
+            phase,
+            ..Default::default()
+        }));
+        assert_eq!(encode(scroll)[1], byte);
+        assert_eq!(decode(&encode(scroll)).unwrap(), scroll);
+    }
+    assert!(matches!(
+        decode(&[12, 9]),
+        Err(ProtocolError::InvalidScrollPhase(_))
+    ));
+}
+
+#[test]
 fn rejects_unknown_event_type() {
     assert!(matches!(
-        decode(&[12]),
+        decode(&[13]),
         Err(ProtocolError::InvalidEventId(_))
     ));
     assert!(matches!(
