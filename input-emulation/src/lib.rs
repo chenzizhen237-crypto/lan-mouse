@@ -139,9 +139,6 @@ impl Pressed {
             log::warn!("releasing {count} keys or buttons which are still held");
         }
         let keys = self.keys.into_iter().map(|key| {
-            if let Ok(key) = input_event::scancode::Linux::try_from(key) {
-                log::trace!("releasing stuck key: {key:?}");
-            }
             Event::Keyboard(KeyboardEvent::Key {
                 time: 0,
                 key,

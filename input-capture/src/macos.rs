@@ -221,7 +221,7 @@ fn get_events(
         let code = ev.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE);
         match KeyMap::from_key_mapping(KeyMapping::Mac(code as u16)) {
             Ok(k) => Ok(k.evdev as u32),
-            Err(()) => Err(CaptureError::KeyMapError(code)),
+            Err(()) => Err(CaptureError::KeyMapError),
         }
     }
 

@@ -244,7 +244,6 @@ fn key_event(event_source: CGEventSource, key: u16, state: u8, modifiers: XMods)
     }
     event.set_flags(flags);
     event.post(CGEventTapLocation::HID);
-    log::trace!("key event: {key} {state}");
 }
 
 /// Posts a `FlagsChanged` event for a modifier key.
@@ -269,7 +268,6 @@ fn modifier_key_event(event_source: CGEventSource, key: u16, depressed: XMods, h
     event.set_type(CGEventType::FlagsChanged);
     event.set_flags(modifier_flags_changed_flags(depressed, held));
     event.post(CGEventTapLocation::HID);
-    log::trace!("modifier key event: {key} {depressed:?}");
 }
 
 // device-dependent bits of the modifier keys (IOLLEvent.h)

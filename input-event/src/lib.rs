@@ -1,4 +1,4 @@
-use std::fmt::{self, Display};
+use std::fmt::{self, Debug, Display};
 
 pub mod error;
 pub mod scancode;
@@ -25,7 +25,9 @@ pub enum PointerEvent {
     AxisDiscrete120 { axis: u8, value: i32 },
 }
 
-#[derive(Debug, PartialEq, Clone, Copy)]
+/// `Debug` and `Display` do not tell which key it is or which modifiers are
+/// active, so that a log never contains what was typed.
+#[derive(PartialEq, Clone, Copy)]
 pub enum KeyboardEvent {
     /// a key press / release event
     Key { time: u32, key: u32, state: u8 },
@@ -84,28 +86,15 @@ impl Display for PointerEvent {
 impl Display for KeyboardEvent {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            KeyboardEvent::Key {
-                time: _,
-                key,
-                state,
-            } => {
-                let scan = scancode::Linux::try_from(*key);
-                if let Ok(scan) = scan {
-                    write!(f, "key({scan:?}, {state})")
-                } else {
-                    write!(f, "key({key}, {state})")
-                }
-            }
-            KeyboardEvent::Modifiers {
-                depressed: mods_depressed,
-                latched: mods_latched,
-                locked: mods_locked,
-                group,
-            } => write!(
-                f,
-                "modifiers({mods_depressed},{mods_latched},{mods_locked},{group})"
-            ),
+            KeyboardEvent::Key { state, .. } => write!(f, "key({state})"),
+            KeyboardEvent::Modifiers { .. } => write!(f, "modifiers"),
         }
+    }
+}
+
+impl Debug for KeyboardEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{self}")
     }
 }
 
@@ -114,6 +103,37 @@ impl Display for Event {
         match self {
             Event::Pointer(p) => write!(f, "{p}"),
             Event::Keyboard(k) => write!(f, "{k}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_keys_do_not_appear_in_logs() {
+        let key = |key| {
+            Event::Keyboard(KeyboardEvent::Key {
+                time: 0,
+                key,
+                state: 1,
+            })
+        };
+        let modifiers = |depressed| {
+            Event::Keyboard(KeyboardEvent::Modifiers {
+                depressed,
+                latched: 0,
+                locked: 0,
+                group: 0,
+            })
+        };
+        // looks the same for different keys
+        for (a, b) in [
+            (key(scancode::Linux::KeyA as u32), key(0xffff)),
+            (modifiers(1), modifiers(4)),
+        ] {
+            assert_eq!(format!("{a:?} {a:#?} {a}"), format!("{b:?} {b:#?} {b}"));
         }
     }
 }

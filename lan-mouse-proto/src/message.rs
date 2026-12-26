@@ -52,7 +52,10 @@
 //! New kinds of events can be added to [`ProtoEvent`] and sent in frames, if
 //! there is another capability for them.
 
-use std::ops::BitAnd;
+use std::{
+    fmt::{self, Debug, Formatter},
+    ops::BitAnd,
+};
 
 use super::{EventType, MAX_EVENT_SIZE, ProtoEvent, ProtocolError, finite};
 
@@ -119,8 +122,9 @@ pub struct Frame {
     pub event: Option<ProtoEvent>,
 }
 
-/// evdev codes of keys and buttons
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// evdev codes of keys and buttons. `Debug` only tells how many there are, so
+/// that a log never contains what was typed.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Codes {
     codes: [u16; Self::MAX],
     len: usize,
@@ -136,6 +140,12 @@ impl Codes {
 
     pub fn contains(&self, code: u32) -> bool {
         self.iter().any(|c| c == code)
+    }
+}
+
+impl Debug for Codes {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{} held", self.len)
     }
 }
 
@@ -533,6 +543,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn typed_keys_do_not_appear_in_logs() {
+        let messages = |code: u32| {
+            let event = ProtoEvent::Input(Event::Keyboard(input_event::KeyboardEvent::Key {
+                time: 0,
+                key: code,
+                state: 1,
+            }));
+            let frame = Message::Frame(Frame {
+                session: 1,
+                number: 1,
+                sequence: 1,
+                sent: 0,
+                x: 0.,
+                y: 0.,
+                event: Some(event),
+            });
+            let held = Message::Held {
+                session: 1,
+                sequence: 1,
+                codes: [code].into_iter().collect(),
+            };
+            format!("{event} {:?} {frame:?} {held:?}", Message::from(event))
+        };
+        assert_eq!(messages(30), messages(48));
     }
 
     #[test]
