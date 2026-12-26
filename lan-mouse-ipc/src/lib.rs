@@ -14,10 +14,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
+use layout::{Point, Rect};
 use serde::{Deserialize, Serialize};
 
 mod connect;
 mod connect_async;
+pub mod layout;
 mod listen;
 
 pub use connect::{FrontendEventReader, FrontendRequestWriter, connect, try_connect};
@@ -148,6 +150,11 @@ pub struct ClientConfig {
     pub port: u16,
     /// position of a client on screen
     pub pos: Position,
+    /// Where the user has put the displays of the client: the top left corner, in the
+    /// coordinates of our own displays. `None` if only the side was chosen, then that
+    /// whole side leads to the client.
+    #[serde(default)]
+    pub place: Option<Point>,
     /// enter hook
     pub cmd: Option<String>,
     /// leave hook
@@ -161,6 +168,7 @@ impl Default for ClientConfig {
             hostname: Default::default(),
             fix_ips: Default::default(),
             pos: Default::default(),
+            place: None,
             cmd: None,
             leave_cmd: None,
         }
@@ -195,6 +203,10 @@ pub struct ClientState {
     /// that predates the Hello event. The frontend uses this to
     /// soft-warn on version mismatch.
     pub peer_commit: Option<[u8; 8]>,
+    /// The displays of the client when it was last connected, in its own
+    /// coordinates. Empty if it never told.
+    #[serde(default)]
+    pub displays: Vec<Rect>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -242,6 +254,10 @@ pub enum FrontendEvent {
     /// The evdev codes of the keys that release the capture.
     /// Only sent after [`FrontendRequest::WatchControl`].
     ReleaseBind(Vec<u32>),
+    /// The displays of this device, empty if they are not known. Then only whole
+    /// sides lead to other devices.
+    /// Only sent after [`FrontendRequest::WatchControl`].
+    Displays(Vec<Rect>),
 }
 
 #[derive(Debug, Eq, PartialEq, Clone, Serialize, Deserialize)]
@@ -264,6 +280,9 @@ pub enum FrontendRequest {
     UpdatePort(ClientHandle, u16),
     /// update position
     UpdatePosition(ClientHandle, Position),
+    /// Put the displays of the client here, see [`ClientConfig::place`]. If that is
+    /// not possible, the nearest free place is taken.
+    UpdatePlace(ClientHandle, Point),
     /// update fix-ips
     UpdateFixIps(ClientHandle, Vec<IpAddr>),
     /// request reenabling input capture
@@ -288,8 +307,8 @@ pub enum FrontendRequest {
     /// does not block forever. `None` also clears a previously sent identifier,
     /// e.g. once the window was closed and its handle became invalid.
     WindowIdentifier(Option<WindowIdentifier>),
-    /// Announces that the frontend understands [`FrontendEvent::ActiveClient`]
-    /// and [`FrontendEvent::ReleaseBind`]. Without it they are never sent, as
+    /// Announces that the frontend understands [`FrontendEvent::ActiveClient`],
+    /// [`FrontendEvent::ReleaseBind`] and [`FrontendEvent::Displays`]. Without it they are never sent, as
     /// older frontends exit when they receive an unknown event.
     WatchControl,
     /// give the input back to this device

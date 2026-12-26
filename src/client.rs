@@ -7,7 +7,7 @@ use std::{
 
 use slab::Slab;
 
-use lan_mouse_ipc::{ClientConfig, ClientHandle, ClientState, Position};
+use lan_mouse_ipc::{ClientConfig, ClientHandle, ClientState, Position, layout::Point};
 
 use crate::config::ConfigClient;
 
@@ -32,12 +32,14 @@ impl ClientManager {
             fix_ips: config_client.ips.into_iter().collect(),
             port: config_client.port,
             pos: config_client.pos,
+            place: config_client.place,
             cmd: config_client.enter_hook,
             leave_cmd: config_client.leave_hook,
         };
         let state = ClientState {
             active: config_client.active,
             ips: HashSet::from_iter(config.fix_ips.iter().cloned()),
+            displays: config_client.displays,
             ..Default::default()
         };
         let handle = self.add_client();
@@ -225,6 +227,18 @@ impl ClientManager {
                 log::info!("update pos {handle} {} -> {}", c.pos, pos);
                 c.pos = pos;
                 s.active
+            }
+            _ => false,
+        }
+    }
+
+    /// Where the user has put the displays of the client, `None` for only the side.
+    /// Returns whether that is new.
+    pub(crate) fn set_place(&self, handle: ClientHandle, place: Option<Point>) -> bool {
+        match self.clients.borrow_mut().get_mut(handle as usize) {
+            Some((c, _)) if c.place != place => {
+                c.place = place;
+                true
             }
             _ => false,
         }

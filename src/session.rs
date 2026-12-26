@@ -373,7 +373,7 @@ impl Inbox {
         if frame.session > self.session {
             // Only the beginning starts a session. If something else arrives
             // first, it is sent again.
-            if !matches!(frame.event, Some(ProtoEvent::Enter(_))) || frame.sequence != 1 {
+            if !frame.event.is_some_and(|e| e.is_enter()) || frame.sequence != 1 {
                 return None;
             }
             if self.close() {

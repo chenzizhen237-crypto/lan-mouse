@@ -52,15 +52,27 @@
 //! With [`Capabilities::SCROLL`], frames may contain scrolling with the phase of the
 //! gesture. Without it, only the older scroll events are sent.
 //!
+//! With [`Capabilities::LAYOUT`], the listen side tells about its displays, so that
+//! the connect side can show them and knows where the cursor has to appear. The
+//! connect side has to say where the cursor comes back, because only its user has
+//! put the displays next to each other:
+//!
+//! ```text
+//!        | ----- Displays ----------------------> |  again and again
+//!        | <---- WayBack ------------------------ |  just before and with every Held
+//!        | <---- Frame 1: EnterAt --------------- |
+//!        | ----- LeaveAt -----------------------> |  instead of Leave
+//! ```
+//!
 //! New kinds of events can be added to [`ProtoEvent`] and sent in frames, if
 //! there is another capability for them.
 
 use std::{
     fmt::{self, Debug, Formatter},
-    ops::BitAnd,
+    ops::{BitAnd, Deref},
 };
 
-use super::{EventType, MAX_EVENT_SIZE, ProtoEvent, ProtocolError, finite};
+use super::{EventType, MAX_EVENT_SIZE, Position, ProtoEvent, ProtocolError, finite};
 
 /// Size of the buffer for receiving messages. Versions up to v0.12.0 close the
 /// connection when they receive more than [`MAX_EVENT_SIZE`] bytes.
@@ -75,6 +87,8 @@ const CAPABILITIES_MARKER: [u8; 2] = *b"LM";
 const FRAME: u8 = 0x81;
 const RECEIVED: u8 = 0x82;
 const HELD: u8 = 0x83;
+const DISPLAYS: u8 = 0x84;
+const WAY_BACK: u8 = 0x85;
 
 /// what a peer understands beyond [`ProtoEvent`]s
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -86,6 +100,9 @@ impl Capabilities {
     pub const SESSIONS: Self = Self(1 << 1);
     /// [`PointerEvent::Scroll`](input_event::PointerEvent::Scroll) in a [`Frame`]
     pub const SCROLL: Self = Self(1 << 2);
+    /// [`Message::Displays`], [`Message::WayBack`], [`ProtoEvent::EnterAt`] and
+    /// [`ProtoEvent::LeaveAt`]
+    pub const LAYOUT: Self = Self(1 << 3);
     /// everything this version supports
     pub const ALL: Self = Self(Self::SESSIONS.0 | Self::SCROLL.0);
 
@@ -167,6 +184,63 @@ impl FromIterator<u32> for Codes {
     }
 }
 
+/// more than anybody has displays
+pub const MAX_LIST_LEN: usize = 8;
+
+/// a few items which fit into a message
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct List<T> {
+    items: [T; MAX_LIST_LEN],
+    len: usize,
+}
+
+impl<T> Deref for List<T> {
+    type Target = [T];
+
+    fn deref(&self) -> &[T] {
+        &self.items[..self.len]
+    }
+}
+
+/// Anything beyond [`MAX_LIST_LEN`] is ignored.
+impl<T: Copy + Default> FromIterator<T> for List<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        let mut list = Self::default();
+        for (slot, item) in list.items.iter_mut().zip(iter) {
+            *slot = item;
+            list.len += 1;
+        }
+        list
+    }
+}
+
+/// Bounds of a display. Not validated.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Display {
+    pub x: i32,
+    pub y: i32,
+    pub width: u16,
+    pub height: u16,
+}
+
+/// A part of one side of the displays. Not validated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stretch {
+    pub pos: Position,
+    pub from: i32,
+    pub to: i32,
+}
+
+impl Default for Stretch {
+    fn default() -> Self {
+        Self {
+            pos: Position::Left,
+            from: 0,
+            to: 0,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Message {
     /// Understood by every version, except that [`ProtoEvent::Hello`] is
@@ -194,6 +268,15 @@ pub enum Message {
         session: u32,
         sequence: u32,
         codes: Codes,
+    },
+    /// The displays of the listen side. Repeated all the time, because it may get
+    /// lost, and when they change.
+    Displays(List<Display>),
+    /// Where the cursor comes back from the listen side in this session: on these
+    /// parts of the edges of its displays. Replaces what was said before.
+    WayBack {
+        session: u32,
+        stretches: List<Stretch>,
     },
 }
 
@@ -270,6 +353,25 @@ impl Reader<'_> {
         self.take().map(u32::from_be_bytes)
     }
 
+    fn i32(&mut self) -> Result<i32, ProtocolError> {
+        self.take().map(i32::from_be_bytes)
+    }
+
+    fn list<T: Copy + Default>(
+        &mut self,
+        item: impl Fn(&mut Self) -> Result<T, ProtocolError>,
+    ) -> Result<List<T>, ProtocolError> {
+        let len = self.u8()?.into();
+        let mut list = List {
+            items: Default::default(),
+            len,
+        };
+        for slot in list.items.get_mut(..len).ok_or(ProtocolError::TooMany)? {
+            *slot = item(self)?;
+        }
+        Ok(list)
+    }
+
     /// The rest has to be an event, possibly followed by something unknown.
     fn event(&mut self) -> Result<ProtoEvent, ProtocolError> {
         let mut buf = [0u8; MAX_EVENT_SIZE];
@@ -325,6 +427,31 @@ impl Message {
                     session,
                     sequence,
                     codes,
+                })
+            }
+            Some(&DISPLAYS) => {
+                reader.u8()?;
+                let displays = reader.list(|r| {
+                    Ok(Display {
+                        x: r.i32()?,
+                        y: r.i32()?,
+                        width: r.u16()?,
+                        height: r.u16()?,
+                    })
+                })?;
+                Ok(Self::Displays(displays))
+            }
+            Some(&WAY_BACK) => {
+                reader.u8()?;
+                Ok(Self::WayBack {
+                    session: reader.u32()?,
+                    stretches: reader.list(|r| {
+                        Ok(Stretch {
+                            pos: r.u8()?.try_into()?,
+                            from: r.i32()?,
+                            to: r.i32()?,
+                        })
+                    })?,
                 })
             }
             Some(_) => match reader.event()? {
@@ -398,13 +525,32 @@ impl Message {
                     encoded.put(&code.to_be_bytes());
                 }
             }
+            Self::Displays(displays) => {
+                encoded.put(&[DISPLAYS, displays.len as u8]);
+                for display in displays.iter() {
+                    encoded.put(&display.x.to_be_bytes());
+                    encoded.put(&display.y.to_be_bytes());
+                    encoded.put(&display.width.to_be_bytes());
+                    encoded.put(&display.height.to_be_bytes());
+                }
+            }
+            Self::WayBack { session, stretches } => {
+                encoded.put(&[WAY_BACK]);
+                encoded.put(&session.to_be_bytes());
+                encoded.put(&[stretches.len as u8]);
+                for stretch in stretches.iter() {
+                    encoded.put(&[stretch.pos as u8]);
+                    encoded.put(&stretch.from.to_be_bytes());
+                    encoded.put(&stretch.to.to_be_bytes());
+                }
+            }
         }
         encoded
     }
 }
 
 // the types of events and other messages must not overlap
-const _: () = assert!((EventType::Hello as u8) < 0x80);
+const _: () = assert!((EventType::LeaveAt as u8) < 0x80);
 
 #[cfg(test)]
 mod tests {
@@ -430,6 +576,23 @@ mod tests {
         Message::Hello {
             commit: COMMIT,
             capabilities,
+        }
+    }
+
+    fn display() -> Display {
+        Display {
+            x: -1,
+            y: 0x0102,
+            width: 1280,
+            height: 800,
+        }
+    }
+
+    fn stretch() -> Stretch {
+        Stretch {
+            pos: Position::Right,
+            from: -2,
+            to: 9,
         }
     }
 
@@ -480,6 +643,17 @@ mod tests {
                     codes: [30, input_event::BTN_LEFT].into_iter().collect(),
                 },
                 vec![0x83, 0, 0, 0, 1, 0, 0, 0, 2, 2, 0, 30, 1, 0x10],
+            ),
+            (
+                Message::Displays([display()].into_iter().collect()),
+                vec![0x84, 1, 0xff, 0xff, 0xff, 0xff, 0, 0, 1, 2, 5, 0, 3, 0x20],
+            ),
+            (
+                Message::WayBack {
+                    session: 7,
+                    stretches: [stretch()].into_iter().collect(),
+                },
+                vec![0x85, 0, 0, 0, 7, 1, 1, 0xff, 0xff, 0xff, 0xfe, 0, 0, 0, 9],
             ),
         ]
     }
@@ -579,6 +753,28 @@ mod tests {
             format!("{event} {:?} {frame:?} {held:?}", Message::from(event))
         };
         assert_eq!(messages(30), messages(48));
+    }
+
+    #[test]
+    fn lists_are_limited() {
+        let displays = Message::Displays([display(); 20].into_iter().collect());
+        let stretches = [stretch(); 20].into_iter().collect();
+        let way_back = Message::WayBack {
+            session: 1,
+            stretches,
+        };
+        assert_eq!(stretches.len(), MAX_LIST_LEN);
+        // the longest ones fit into a datagram
+        for (message, count) in [(displays, 1), (way_back, 5)] {
+            let mut bytes = message.encode().as_ref().to_vec();
+            assert_eq!(Message::decode(&bytes).unwrap(), message);
+            for len in [9, 255] {
+                bytes[count] = len;
+                bytes.resize(4096, 0);
+                let result = Message::decode(&bytes);
+                assert!(matches!(result, Err(ProtocolError::TooMany)));
+            }
+        }
     }
 
     #[test]

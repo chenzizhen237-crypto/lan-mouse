@@ -42,7 +42,7 @@ struct Connection {
 fn needs_watch_control(event: &FrontendEvent) -> bool {
     matches!(
         event,
-        FrontendEvent::ActiveClient(_) | FrontendEvent::ReleaseBind(_)
+        FrontendEvent::ActiveClient(_) | FrontendEvent::ReleaseBind(_) | FrontendEvent::Displays(_)
     )
 }
 

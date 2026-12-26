@@ -7,7 +7,10 @@ use std::{
 };
 use thiserror::Error;
 
-pub use message::{Capabilities, Codes, Encoded, Frame, MAX_MESSAGE_SIZE, Message};
+pub use message::{
+    Capabilities, Codes, Display as DisplayBounds, Encoded, Frame, List, MAX_LIST_LEN,
+    MAX_MESSAGE_SIZE, Message, Stretch,
+};
 
 mod message;
 
@@ -31,6 +34,9 @@ pub enum ProtocolError {
     /// the message ends too early
     #[error("incomplete message")]
     Truncated,
+    /// a list is longer than allowed
+    #[error("too many items")]
+    TooMany,
     /// NaN or infinity
     #[error("not a finite number")]
     NotFinite,
@@ -89,6 +95,14 @@ pub enum ProtoEvent {
     ///
     /// Use [`Message::Hello`] to announce [`Capabilities`] with it.
     Hello { commit: [u8; 8] },
+    /// [`ProtoEvent::Enter`] at this point, which is in the coordinates of the
+    /// displays the receiver told about ([`Message::Displays`]). Only in a [`Frame`],
+    /// and only for peers with [`Capabilities::LAYOUT`].
+    EnterAt { pos: Position, x: i32, y: i32 },
+    /// [`ProtoEvent::Leave`] of the listen side: the cursor left at this point, which
+    /// is in the coordinates of its own displays. Only as an answer to
+    /// [`ProtoEvent::EnterAt`].
+    LeaveAt { pos: Position, x: i32, y: i32 },
 }
 
 impl Display for ProtoEvent {
@@ -110,6 +124,8 @@ impl Display for ProtoEvent {
                 let s = std::str::from_utf8(commit).unwrap_or("????????");
                 write!(f, "Hello({s})")
             }
+            ProtoEvent::EnterAt { pos, x, y } => write!(f, "EnterAt({pos}, {x}, {y})"),
+            ProtoEvent::LeaveAt { pos, x, y } => write!(f, "LeaveAt({pos}, {x}, {y})"),
         }
     }
 }
@@ -131,9 +147,18 @@ pub enum EventType {
     Hello,
     /// only for peers with [`Capabilities::SCROLL`]
     PointerScroll,
+    /// only for peers with [`Capabilities::LAYOUT`]
+    EnterAt,
+    /// only for peers with [`Capabilities::LAYOUT`]
+    LeaveAt,
 }
 
 impl ProtoEvent {
+    /// whether a session begins with this
+    pub fn is_enter(&self) -> bool {
+        matches!(self, Self::Enter(_) | Self::EnterAt { .. })
+    }
+
     fn event_type(&self) -> EventType {
         match self {
             ProtoEvent::Input(e) => match e {
@@ -155,6 +180,8 @@ impl ProtoEvent {
             ProtoEvent::Leave(_) => EventType::Leave,
             ProtoEvent::Ack(_) => EventType::Ack,
             ProtoEvent::Hello { .. } => EventType::Hello,
+            ProtoEvent::EnterAt { .. } => EventType::EnterAt,
+            ProtoEvent::LeaveAt { .. } => EventType::LeaveAt,
         }
     }
 }
@@ -225,6 +252,16 @@ impl TryFrom<[u8; MAX_EVENT_SIZE]> for ProtoEvent {
                 }
                 Ok(Self::Hello { commit })
             }
+            EventType::EnterAt => Ok(Self::EnterAt {
+                pos: decode_u8(&mut buf)?.try_into()?,
+                x: decode_i32(&mut buf)?,
+                y: decode_i32(&mut buf)?,
+            }),
+            EventType::LeaveAt => Ok(Self::LeaveAt {
+                pos: decode_u8(&mut buf)?.try_into()?,
+                x: decode_i32(&mut buf)?,
+                y: decode_i32(&mut buf)?,
+            }),
         }
     }
 }
@@ -305,6 +342,11 @@ impl From<ProtoEvent> for ([u8; MAX_EVENT_SIZE], usize) {
                     for b in commit.iter() {
                         encode_u8(buf, len, *b);
                     }
+                }
+                ProtoEvent::EnterAt { pos, x, y } | ProtoEvent::LeaveAt { pos, x, y } => {
+                    encode_u8(buf, len, pos as u8);
+                    encode_i32(buf, len, x);
+                    encode_i32(buf, len, y);
                 }
             }
         }

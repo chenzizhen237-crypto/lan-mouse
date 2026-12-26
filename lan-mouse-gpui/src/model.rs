@@ -496,6 +496,7 @@ impl Model {
                 self.control = handle.map_or(Control::Local, Control::Device);
             }
             FrontendEvent::ReleaseBind(keys) => self.release_bind = Some(keys),
+            FrontendEvent::Displays(_) => {}
         }
         effects
     }

@@ -13,6 +13,7 @@ use input_event::scancode;
 use lan_mouse_ipc::{
     AsyncFrontendListener, ClientHandle, FrontendEvent, FrontendRequest, IpcError,
     IpcListenerCreationError, MIN_RELEASE_BIND_KEYS, Position, Status,
+    layout::{Point, valid_point},
 };
 use local_channel::mpsc::{Receiver, channel};
 use log;
@@ -310,6 +311,10 @@ impl Service {
                 self.update_pos(handle, pos);
                 self.save_config();
             }
+            FrontendRequest::UpdatePlace(handle, place) => {
+                self.update_place(handle, place);
+                self.save_config();
+            }
             FrontendRequest::ResolveDns(handle) => self.resolve(handle),
             FrontendRequest::Sync => self.sync_frontend(),
             FrontendRequest::RemoveAuthorizedKey(key) => {
@@ -380,6 +385,8 @@ impl Service {
                 active: s.active,
                 enter_hook: c.cmd,
                 leave_hook: c.leave_cmd,
+                place: c.place,
+                displays: s.displays,
             })
             .collect();
         self.config.set_clients(clients);
@@ -753,6 +760,13 @@ impl Service {
         if self.client_manager.set_pos(handle, pos) {
             self.deactivate_client(handle);
             self.activate_client(handle);
+        }
+        self.broadcast_client(handle);
+    }
+
+    fn update_place(&mut self, handle: ClientHandle, place: Point) {
+        if valid_point(place) {
+            self.client_manager.set_place(handle, Some(place));
         }
         self.broadcast_client(handle);
     }

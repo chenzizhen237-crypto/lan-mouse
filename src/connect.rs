@@ -558,14 +558,13 @@ impl LanMouseConnection {
             return Err(LanMouseConnectionError::Unauthorized(fingerprint));
         }
         // everything else, like releasing keys, does no harm
-        let enters = matches!(
-            message,
-            Message::Event(ProtoEvent::Enter(_))
-                | Message::Frame(Frame {
-                    event: Some(ProtoEvent::Enter(_)),
-                    ..
-                })
-        );
+        let enters = match message {
+            Message::Event(event)
+            | Message::Frame(Frame {
+                event: Some(event), ..
+            }) => event.is_enter(),
+            _ => false,
+        };
         if enters && !shared.client_manager.alive(handle) {
             return Err(LanMouseConnectionError::TargetEmulationDisabled);
         }

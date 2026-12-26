@@ -161,6 +161,8 @@ fn connection(
         active: true,
         enter_hook: None,
         leave_hook: None,
+        place: None,
+        displays: vec![],
     });
     let (rejected_tx, _) = channel();
     let connection = LanMouseConnection::new(cert, clients, authorize(server), rejected_tx);

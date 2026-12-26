@@ -17,7 +17,10 @@ use toml;
 use toml_edit::{self, DocumentMut};
 
 use lan_mouse_cli::CliArgs;
-use lan_mouse_ipc::{DEFAULT_PORT, Position};
+use lan_mouse_ipc::{
+    DEFAULT_PORT, Position,
+    layout::{Point, Rect, valid_displays, valid_point},
+};
 
 use input_event::scancode::{
     self,
@@ -81,6 +84,11 @@ struct TomlClient {
     activate_on_startup: Option<bool>,
     enter_hook: Option<String>,
     leave_hook: Option<String>,
+    /// see [`lan_mouse_ipc::ClientConfig::place`]; versions which do not know it use
+    /// `position`
+    place: Option<Point>,
+    /// The displays of the client when it was last connected
+    displays: Option<Vec<Rect>>,
 }
 
 impl ConfigToml {
@@ -282,6 +290,9 @@ pub struct ConfigClient {
     pub active: bool,
     pub enter_hook: Option<String>,
     pub leave_hook: Option<String>,
+    pub place: Option<Point>,
+    /// empty if they are not known
+    pub displays: Vec<Rect>,
 }
 
 impl From<TomlClient> for ConfigClient {
@@ -301,6 +312,11 @@ impl From<TomlClient> for ConfigClient {
             active,
             enter_hook,
             leave_hook,
+            place: toml.place.filter(|&place| valid_point(place)),
+            displays: toml
+                .displays
+                .filter(|displays| valid_displays(displays))
+                .unwrap_or_default(),
         }
     }
 }
@@ -330,6 +346,8 @@ impl From<ConfigClient> for TomlClient {
             activate_on_startup,
             enter_hook,
             leave_hook,
+            place: client.place,
+            displays: Some(client.displays).filter(|displays| !displays.is_empty()),
         }
     }
 }
@@ -679,6 +697,59 @@ mod tests {
             let clients = open().clients();
             assert_eq!(clients.len(), 1);
             assert_eq!(clients[0].hostname.as_deref(), Some("studio"));
+        });
+    }
+
+    #[test]
+    fn place_of_a_client_is_kept() {
+        let place = Point { x: 1512, y: -240 };
+        let displays = vec![
+            Rect::new(0, 0, 2560, 1440),
+            Rect::new(-1080, -200, 1080, 1920),
+        ];
+        with_config("place", ONE_CLIENT, |open| {
+            let mut config = open();
+            let mut clients = config.clients();
+            // as written by an older version
+            assert_eq!(clients[0].place, None);
+            assert!(clients[0].displays.is_empty());
+            clients[0].place = Some(place);
+            clients[0].displays = displays.clone();
+            config.set_clients(clients);
+            config.write_back().unwrap();
+            let clients = open().clients();
+            assert_eq!(clients[0].place, Some(place));
+            assert_eq!(clients[0].displays, displays);
+            // which is all that older versions look at
+            assert_eq!(clients[0].pos, Position::Right);
+            assert_eq!(clients[0].hostname.as_deref(), Some("studio"));
+        });
+    }
+
+    #[test]
+    fn nothing_is_added_for_a_client_without_a_place() {
+        with_config("no-place", ONE_CLIENT, |open| {
+            let mut config = open();
+            let clients = config.clients();
+            config.set_clients(clients);
+            config.write_back().unwrap();
+            let content = fs::read_to_string(config.config_path()).unwrap();
+            assert!(content.contains("studio"));
+            assert!(!content.contains("place") && !content.contains("displays"));
+        });
+    }
+
+    #[test]
+    fn absurd_places_are_ignored() {
+        let content = format!(
+            "{ONE_CLIENT}place = {{ x = 2000000000, y = 0 }}\n\
+             displays = [{{ x = 0, y = 0, width = 0, height = -1 }}]\n"
+        );
+        with_config("absurd", &content, |open| {
+            let clients = open().clients();
+            assert_eq!(clients.len(), 1);
+            assert_eq!(clients[0].place, None);
+            assert!(clients[0].displays.is_empty());
         });
     }
 }

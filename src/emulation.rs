@@ -450,7 +450,8 @@ impl ListenTask {
                 }
                 self.listener.reply(addr, reply).await;
             }
-            Message::Received { .. } => {}
+            // only the listen side sends its displays
+            Message::Received { .. } | Message::Displays(_) | Message::WayBack { .. } => {}
         }
     }
 
