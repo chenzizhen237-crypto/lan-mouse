@@ -7,6 +7,7 @@ pub mod config;
 mod connect;
 mod crypto;
 mod dns;
+mod edges;
 mod emulation;
 pub mod emulation_test;
 mod listen;
@@ -15,3 +16,5 @@ pub mod logging;
 mod peer_health;
 mod recovery;
 pub mod service;
+#[cfg(target_os = "macos")]
+pub mod watchdog;

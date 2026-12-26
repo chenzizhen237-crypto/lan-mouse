@@ -14,6 +14,9 @@ use input_event::{Event, KeyboardEvent, scancode};
 
 pub use error::{CaptureCreationError, CaptureError, InputCaptureError};
 
+#[cfg(target_os = "macos")]
+pub use macos::report_captures_to;
+
 pub mod error;
 
 #[cfg(libei)]
@@ -53,6 +56,9 @@ pub enum CaptureEvent {
     /// the backend released the capture on its own, e.g. because the release
     /// bind was pressed or the consumer was too slow
     Released,
+    /// a position was crossed which is not open, see
+    /// [`InputCapture::set_open`]. Nothing is captured.
+    Crossed,
 }
 
 impl Display for CaptureEvent {
@@ -61,6 +67,7 @@ impl Display for CaptureEvent {
             CaptureEvent::Begin => write!(f, "begin capture"),
             CaptureEvent::Input(e) => write!(f, "{e}"),
             CaptureEvent::Released => write!(f, "capture released"),
+            CaptureEvent::Crossed => write!(f, "crossed closed position"),
         }
     }
 }
@@ -203,6 +210,17 @@ impl InputCapture {
         self.capture.renew_lease();
     }
 
+    /// Whether crossing the given position may capture input. Positions start
+    /// out closed, and closing one releases a capture there.
+    ///
+    /// Only the macOS backend supports this: it reports a
+    /// [`CaptureEvent::Crossed`] at a closed position. The others capture
+    /// regardless, so on [`CaptureEvent::Begin`] the consumer has to release
+    /// the capture itself.
+    pub fn set_open(&mut self, pos: Position, open: bool) {
+        self.capture.set_open(pos, open);
+    }
+
     /// Keys which release the capture when held together, for backends which
     /// can detect that without the consumer.
     pub fn set_release_bind(&mut self, keys: &[scancode::Linux]) {
@@ -295,6 +313,13 @@ impl Stream for InputCapture {
             return Poll::Ready(Some(Ok((handle.copied().unwrap_or_default(), event))));
         }
 
+        // about the position, not about a particular client there
+        if event == CaptureEvent::Crossed {
+            if let Some(&id) = self.position_map.get(&pos).and_then(|ids| ids.first()) {
+                return Poll::Ready(Some(Ok((id, event))));
+            }
+        }
+
         let len = self
             .position_map
             .get(&pos)
@@ -343,6 +368,9 @@ trait Capture: Stream<Item = Result<(Position, CaptureEvent), CaptureError>> + U
 
     /// see [`InputCapture::renew_lease`]
     fn renew_lease(&mut self) {}
+
+    /// see [`InputCapture::set_open`]
+    fn set_open(&mut self, _pos: Position, _open: bool) {}
 
     /// see [`InputCapture::set_release_bind`]
     fn set_release_bind(&mut self, _keys: &[scancode::Linux]) {}

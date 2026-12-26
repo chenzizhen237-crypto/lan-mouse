@@ -244,6 +244,41 @@ fn setup_menu(app: &adw::Application) {
     app.set_menubar(Some(&menu))
 }
 
+// only a few exist at a time
+#[allow(clippy::large_enum_variant)]
+enum ServiceEvent {
+    Frontend(FrontendEvent),
+    /// connected to a new daemon
+    Reconnected(lan_mouse_ipc::FrontendRequestWriter),
+    /// there is no daemon anymore
+    Lost,
+}
+
+/// On macOS, a daemon which froze is killed and started again.
+const DAEMON_IS_RESTARTED: bool = cfg!(target_os = "macos");
+
+/// Wait for a daemon which is being restarted, `None` if that does not happen.
+fn reconnect() -> Option<(
+    lan_mouse_ipc::FrontendEventReader,
+    lan_mouse_ipc::FrontendRequestWriter,
+)> {
+    use std::time::{Duration, Instant};
+    // longer than the supervisor of the daemon waits before it starts a new one
+    const TIMEOUT: Duration = Duration::from_secs(15);
+    if !DAEMON_IS_RESTARTED {
+        return None;
+    }
+    log::warn!("lost the connection to the daemon, reconnecting");
+    let start = Instant::now();
+    while start.elapsed() < TIMEOUT {
+        std::thread::sleep(Duration::from_millis(100));
+        if let Ok(connection) = lan_mouse_ipc::try_connect() {
+            return Some(connection);
+        }
+    }
+    None
+}
+
 fn build_ui(app: &Application, service_spawned: bool) {
     // If a window already exists (re-activation), just present it
     if let Some(window) = app.windows().first() {
@@ -285,13 +320,28 @@ fn build_ui(app: &Application, service_spawned: bool) {
     let (sender, receiver) = async_channel::bounded(10);
 
     gio::spawn_blocking(move || {
-        while let Some(e) = frontend_rx.next_event() {
-            match e {
-                Ok(e) => sender.send_blocking(e).unwrap(),
-                Err(e) => {
-                    log::error!("{e}");
-                    break;
+        loop {
+            while let Some(e) = frontend_rx.next_event() {
+                match e {
+                    // fails if the window is gone
+                    Ok(e) => {
+                        if sender.send_blocking(ServiceEvent::Frontend(e)).is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        log::error!("{e}");
+                        break;
+                    }
                 }
+            }
+            let Some((rx, tx)) = reconnect() else {
+                let _ = sender.send_blocking(ServiceEvent::Lost);
+                return;
+            };
+            frontend_rx = rx;
+            if sender.send_blocking(ServiceEvent::Reconnected(tx)).is_err() {
+                return;
             }
         }
     });
@@ -396,7 +446,29 @@ fn build_ui(app: &Application, service_spawned: bool) {
         window,
         async move {
             loop {
-                let notify = receiver.recv().await.unwrap_or_else(|_| process::exit(1));
+                let event = receiver.recv().await.unwrap_or_else(|_| process::exit(1));
+                let notify = match event {
+                    ServiceEvent::Frontend(notify) => notify,
+                    ServiceEvent::Reconnected(frontend_tx) => {
+                        log::info!("connected to the daemon again");
+                        // followed by the complete state
+                        window.reconnected(frontend_tx);
+                        window.request(FrontendRequest::WindowIdentifier(None));
+                        continue;
+                    }
+                    ServiceEvent::Lost if !DAEMON_IS_RESTARTED => process::exit(1),
+                    ServiceEvent::Lost => {
+                        log::error!("the daemon is gone");
+                        window.set_capture(false);
+                        window.set_emulation(false);
+                        let toast = adw::Toast::new(
+                            "Lan Mouse stopped in the background. Restart it to continue.",
+                        );
+                        toast.set_timeout(0);
+                        window.add_toast(toast);
+                        break;
+                    }
+                };
                 match notify {
                     FrontendEvent::Created(handle, client, state) => {
                         window.new_client(handle, client, state)

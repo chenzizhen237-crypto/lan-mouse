@@ -436,6 +436,10 @@ impl Service {
             }
             EmulationEvent::ReleaseNotify => self.capture.release(),
             EmulationEvent::Connected { addr, fingerprint } => {
+                // it is back, so do not wait until it is looked for again
+                if let Some(handle) = self.client_manager.get_client(addr) {
+                    self.capture.probe(handle);
+                }
                 self.notify_frontend(FrontendEvent::DeviceConnected { addr, fingerprint });
             }
             EmulationEvent::PeerHello { addr, commit } => {
@@ -471,6 +475,9 @@ impl Service {
             }
             ICaptureEvent::ClientEntered(handle) => {
                 log::info!("entering client {handle} ...");
+                self.spawn_hook_command(handle, HookKind::Enter);
+            }
+            ICaptureEvent::NeedsAddress(handle) => {
                 // the startup lookup may have failed (e.g. network / mDNS
                 // not ready yet) => retry instead of staying unreachable
                 if let Some((_, s)) = self.client_manager.get_state(handle) {
@@ -478,7 +485,6 @@ impl Service {
                         self.resolve(handle);
                     }
                 }
-                self.spawn_hook_command(handle, HookKind::Enter);
             }
             ICaptureEvent::Error(e) => self.notify_frontend(FrontendEvent::Error(e)),
             ICaptureEvent::ClientLeft(handle) => {

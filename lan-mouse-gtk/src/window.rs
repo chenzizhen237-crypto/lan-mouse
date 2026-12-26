@@ -51,6 +51,16 @@ impl Window {
         window
     }
 
+    /// Use the connection to a new daemon, which numbers the clients anew.
+    pub(super) fn reconnected(&self, conn: FrontendRequestWriter) {
+        self.imp()
+            .frontend_request_writer
+            .borrow_mut()
+            .replace(conn);
+        self.clients().remove_all();
+        self.update_placeholder_visibility();
+    }
+
     fn clients(&self) -> gio::ListStore {
         self.imp()
             .clients

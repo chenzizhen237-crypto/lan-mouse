@@ -1,7 +1,10 @@
 use super::{
     Capture, CaptureError, CaptureEvent, Position,
     error::MacosCaptureCreationError,
-    gate::{Cursor, Failure, Gate, Held, Producer, QUEUE_CAPACITY, Queued, WATCHDOG_INTERVAL_MS},
+    gate::{
+        Cursor, Failure, Gate, Held, POSITIONS, Producer, QUEUE_CAPACITY, Queued,
+        WATCHDOG_INTERVAL_MS,
+    },
     tap_health::{Health, Probe, Verdict},
 };
 use async_trait::async_trait;
@@ -35,7 +38,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     task::{Context, Poll, ready},
     thread::{self, JoinHandle},
@@ -52,10 +55,22 @@ fn now_ms() -> u64 {
     START.get_or_init(Instant::now).elapsed().as_millis() as u64
 }
 
+static CAPTURES: OnceLock<&'static AtomicU32> = OnceLock::new();
+
+/// Count the captures in progress in `counter`. It is raised before a capture
+/// takes any effect and lowered after it was released completely, so memory
+/// shared with another process tells that one what a frozen process left behind.
+pub fn report_captures_to(counter: &'static AtomicU32) {
+    let _ = CAPTURES.set(counter);
+}
+
 struct MacCursor;
 
 impl Cursor for MacCursor {
     fn hide(&self) {
+        if let Some(captures) = CAPTURES.get() {
+            captures.fetch_add(1, Ordering::SeqCst);
+        }
         if let Err(e) = CGDisplay::hide_cursor(&CGDisplay::main()) {
             log::warn!("failed to hide cursor: {e}");
         }
@@ -67,6 +82,9 @@ impl Cursor for MacCursor {
         }
         if let Err(e) = CGDisplay::show_cursor(&CGDisplay::main()) {
             log::warn!("failed to show cursor: {e}");
+        }
+        if let Some(captures) = CAPTURES.get() {
+            captures.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
@@ -105,7 +123,9 @@ impl InputCaptureState {
         Ok(res)
     }
 
+    /// the crossed position, preferably an open one if it is a corner
     fn crossed(&self, gate: &Gate, event: &CGEvent) -> Option<Position> {
+        let mut closed = None;
         let location = event.location();
         let relative_x = event.get_double_value_field(EventField::MOUSE_EVENT_DELTA_X);
         let relative_y = event.get_double_value_field(EventField::MOUSE_EVENT_DELTA_Y);
@@ -113,12 +133,7 @@ impl InputCaptureState {
         // The cursor can rest exactly on the left / top bound, so the motion
         // must also point towards the barrier. Otherwise moving along the
         // edge would count as crossing it.
-        for position in [
-            Position::Left,
-            Position::Right,
-            Position::Top,
-            Position::Bottom,
-        ] {
+        for position in POSITIONS {
             if !gate.has_position(position) {
                 continue;
             }
@@ -135,11 +150,14 @@ impl InputCaptureState {
                     && relative_y > 0.0
                     && (location.y + relative_y) >= self.bounds.ymax)
             {
-                log::debug!("Crossed barrier into position: {position:?}");
-                return Some(position);
+                if gate.is_open(position) {
+                    log::debug!("Crossed barrier into position: {position:?}");
+                    return Some(position);
+                }
+                closed.get_or_insert(position);
             }
         }
-        None
+        closed
     }
 
     // Get the max bounds of all displays
@@ -440,6 +458,9 @@ fn handle_tap_event(
                     Some(_) => swallow(cg_ev),
                     None => CallbackResult::Keep,
                 };
+            }
+            if !gate.is_open(pos) {
+                gate.report_crossing(pos);
             }
         }
     }
@@ -799,6 +820,10 @@ impl Capture for MacOSInputCapture {
 
     fn renew_lease(&mut self) {
         self.gate.renew(now_ms());
+    }
+
+    fn set_open(&mut self, pos: Position, open: bool) {
+        self.gate.set_open(pos, open);
     }
 
     fn set_release_bind(&mut self, keys: &[scancode::Linux]) {

@@ -3,26 +3,36 @@ use lan_mouse_proto::{MAX_EVENT_SIZE, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use rustls::pki_types::CertificateDer;
 use std::{
-    collections::{HashMap, VecDeque},
     net::SocketAddr,
     rc::Rc,
-    sync::{Arc, Mutex, RwLock},
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 use thiserror::Error;
 use tokio::{
     sync::Mutex as AsyncMutex,
-    task::{JoinHandle, spawn_local},
+    task::{JoinHandle, JoinSet, spawn_local},
 };
 use webrtc_dtls::{
     config::{ClientAuthType::RequireAnyClientCert, Config, ExtendedMasterSecretType},
     conn::DTLSConn,
     crypto::Certificate,
-    listener::listen,
 };
-use webrtc_util::{Conn, Error, conn::Listener};
+use webrtc_util::{
+    Conn, Error,
+    conn::{Listener, conn_udp_listener::ListenConfig},
+};
 
-use crate::crypto;
+use crate::{
+    connect::{AuthorizedKeys, verify_peer},
+    crypto,
+};
+
+/// a peer which did not finish its handshake after this time is gone
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_HANDSHAKES: usize = 32;
+/// first byte of a DTLS record belonging to a handshake
+const HANDSHAKE_RECORD: u8 = 22;
 
 #[derive(Error, Debug)]
 pub enum ListenerCreationError {
@@ -73,58 +83,91 @@ pub(crate) fn server_config(cert: Certificate, verify_peer: VerifyPeerCertificat
     }
 }
 
+type ArcListener = Arc<dyn Listener + Send + Sync>;
+
+/// Listen for peers starting a handshake. The handshake itself is up to the
+/// caller: `webrtc_dtls::listener` does one after the other, so that a single
+/// peer which went away in the middle of it blocks all others.
+async fn listen(addr: SocketAddr) -> Result<ArcListener, Error> {
+    let mut config = ListenConfig {
+        accept_filter: Some(Box::new(|packet| {
+            let is_handshake = packet.first() == Some(&HANDSHAKE_RECORD);
+            Box::pin(async move { is_handshake })
+        })),
+        ..Default::default()
+    };
+    Ok(Arc::new(config.listen(addr).await?))
+}
+
+enum Handshake {
+    Done {
+        conn: ArcConn,
+        addr: SocketAddr,
+        fingerprint: String,
+    },
+    Rejected {
+        fingerprint: String,
+    },
+    Failed,
+}
+
+async fn handshake(
+    conn: ArcConn,
+    addr: SocketAddr,
+    cert: Certificate,
+    authorized_keys: AuthorizedKeys,
+) -> Handshake {
+    let seen = Arc::new(OnceLock::new());
+    let verify = {
+        let seen = seen.clone();
+        Arc::new(move |certs: &[Vec<u8>], _: &[CertificateDer<'static>]| {
+            verify_peer(certs, &authorized_keys, &seen)
+        })
+    };
+    let handshake = DTLSConn::new(conn, server_config(cert, verify), false, None);
+    let result = tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await;
+    match (result, seen.get().cloned()) {
+        (Ok(Ok(conn)), Some(fingerprint)) => Handshake::Done {
+            conn: Arc::new(conn),
+            addr,
+            fingerprint,
+        },
+        (Ok(Err(webrtc_dtls::Error::ErrVerifyDataMismatch)), Some(fingerprint)) => {
+            Handshake::Rejected { fingerprint }
+        }
+        (Ok(Ok(_)), None) => {
+            log::warn!("{addr} connected without a certificate");
+            Handshake::Failed
+        }
+        (Ok(Err(e)), _) => {
+            log::warn!("accept: {addr}: {e}");
+            Handshake::Failed
+        }
+        (Err(_), _) => {
+            log::debug!("accept: {addr} did not finish its handshake");
+            Handshake::Failed
+        }
+    }
+}
+
 impl LanMouseListener {
     pub(crate) async fn new(
         port: u16,
         cert: Certificate,
-        authorized_keys: Arc<RwLock<HashMap<String, String>>>,
+        authorized_keys: AuthorizedKeys,
     ) -> Result<Self, ListenerCreationError> {
+        let listener = listen(any_address(port)).await?;
+        Ok(Self::with_listener(listener, cert, authorized_keys))
+    }
+
+    fn with_listener(
+        mut listener: ArcListener,
+        cert: Certificate,
+        authorized_keys: AuthorizedKeys,
+    ) -> Self {
         let (listen_tx, listen_rx) = channel();
         let (request_port_change, mut request_port_change_rx) = channel();
         let (port_changed_tx, port_changed) = channel();
-        let connection_attempts: Arc<Mutex<VecDeque<String>>> = Default::default();
-
-        let authorized = authorized_keys.clone();
-        let verify_peer_certificate: VerifyPeerCertificateFn = {
-            let connection_attempts = connection_attempts.clone();
-            Arc::new(
-                move |certs: &[Vec<u8>], _chains: &[CertificateDer<'static>]| {
-                    // Not ErrVerifyDataMismatch: the accept loop would pop
-                    // an unrelated entry from `connection_attempts`.
-                    if certs.is_empty() {
-                        return Err(webrtc_dtls::Error::ErrInvalidCertificate);
-                    }
-                    if certs.len() != 1 {
-                        log::warn!(
-                            "peer sent a chain of {} certificates, only the first (leaf) is checked",
-                            certs.len()
-                        );
-                    }
-                    let fingerprints = certs
-                        .iter()
-                        .map(|c| crypto::generate_fingerprint(c))
-                        .collect::<Vec<_>>();
-                    if authorized
-                        .read()
-                        .expect("lock")
-                        .contains_key(&fingerprints[0])
-                    {
-                        Ok(())
-                    } else {
-                        let fingerprint = fingerprints.into_iter().next().expect("fingerprint");
-                        connection_attempts
-                            .lock()
-                            .expect("lock")
-                            .push_back(fingerprint);
-                        Err(webrtc_dtls::Error::ErrVerifyDataMismatch)
-                    }
-                },
-            )
-        };
-        let cfg = server_config(cert, verify_peer_certificate);
-
-        let listen_addr = SocketAddr::new("0.0.0.0".parse().expect("invalid ip"), port);
-        let mut listener = listen(listen_addr, cfg.clone()).await?;
 
         let conns: Rc<AsyncMutex<Vec<(SocketAddr, ArcConn)>>> =
             Rc::new(AsyncMutex::new(Vec::new()));
@@ -132,48 +175,41 @@ impl LanMouseListener {
         let conns_clone = conns.clone();
         let listen_task: JoinHandle<()> = {
             let listen_tx = listen_tx.clone();
-            let connection_attempts = connection_attempts.clone();
             spawn_local(async move {
+                let mut handshakes = JoinSet::new();
                 loop {
-                    let sleep = tokio::time::sleep(Duration::from_secs(2));
                     tokio::select! {
-                        /* workaround for https://github.com/webrtc-rs/webrtc/issues/614 */
-                        _ = sleep => continue,
-                        c = listener.accept() => match c {
+                        c = listener.accept(), if handshakes.len() < MAX_HANDSHAKES => match c {
                             Ok((conn, addr)) => {
+                                handshakes.spawn_local(handshake(
+                                    conn,
+                                    addr,
+                                    cert.clone(),
+                                    authorized_keys.clone(),
+                                ));
+                            }
+                            Err(e) => {
+                                log::warn!("accept: {e:?}");
+                                // do not spin if this is permanent
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            }
+                        },
+                        Some(result) = handshakes.join_next() => match result {
+                            Ok(Handshake::Done { conn, addr, fingerprint }) => {
                                 log::info!("dtls client connected, ip: {addr}");
-                                let mut conns = conns_clone.lock().await;
-                                conns.push((addr, conn.clone()));
-                                let dtls_conn: &DTLSConn = conn.as_any().downcast_ref().expect("dtls conn");
-                                let certs = dtls_conn.connection_state().await.peer_certificates;
-                                let cert = certs.first().expect("cert");
-                                let fingerprint = crypto::generate_fingerprint(cert);
+                                conns_clone.lock().await.push((addr, conn.clone()));
                                 listen_tx.send(ListenEvent::Accept { addr, fingerprint }).expect("channel closed");
                                 spawn_local(read_loop(conns_clone.clone(), addr, conn, listen_tx.clone()));
-                            },
-                            Err(e) => {
-                                if let Error::Std(ref e) = e {
-                                    if let Some(e) = e.0.downcast_ref::<webrtc_dtls::Error>() {
-                                        match e {
-                                            webrtc_dtls::Error::ErrVerifyDataMismatch => {
-                                                if let Some(fingerprint) = connection_attempts.lock().expect("lock").pop_front() {
-                                                    listen_tx.send(ListenEvent::Rejected { fingerprint }).expect("channel closed");
-                                                }
-                                            }
-                                            _ => log::warn!("accept: {e}"),
-                                        }
-                                    } else {
-                                        log::warn!("accept: {e:?}");
-                                    }
-                                } else {
-                                    log::warn!("accept: {e:?}");
-                                }
                             }
+                            Ok(Handshake::Rejected { fingerprint }) => {
+                                listen_tx.send(ListenEvent::Rejected { fingerprint }).expect("channel closed");
+                            }
+                            Ok(Handshake::Failed) => {}
+                            Err(e) => log::warn!("accept: {e}"),
                         },
                         port = request_port_change_rx.recv() => {
                             let port = port.expect("channel closed");
-                            let listen_addr = SocketAddr::new("0.0.0.0".parse().expect("invalid ip"), port);
-                            match listen(listen_addr, cfg.clone()).await {
+                            match listen(any_address(port)).await {
                                 Ok(new_listener) => {
                                     let _ = listener.close().await;
                                     listener = new_listener;
@@ -190,14 +226,14 @@ impl LanMouseListener {
             })
         };
 
-        Ok(Self {
+        Self {
             conns,
             listen_rx,
             listen_tx,
             listen_task,
             port_changed,
             request_port_change,
-        })
+        }
     }
 
     pub(crate) fn request_port_change(&mut self, port: u16) {
@@ -248,6 +284,10 @@ impl LanMouseListener {
     }
 }
 
+fn any_address(port: u16) -> SocketAddr {
+    SocketAddr::from(([0, 0, 0, 0], port))
+}
+
 impl Stream for LanMouseListener {
     type Item = ListenEvent;
 
@@ -294,4 +334,170 @@ async fn read_loop(
         .expect("connection not found");
     conns.remove(index);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        client::ClientManager,
+        config::ConfigClient,
+        connect::{LanMouseConnection, LanMouseConnectionError, connect},
+    };
+    use lan_mouse_ipc::ClientHandle;
+    use std::{collections::HashSet, time::Instant};
+    use tokio::{net::UdpSocket, task::LocalSet, time::timeout};
+
+    fn certificate() -> Certificate {
+        Certificate::generate_self_signed(vec!["ignored".to_owned()]).expect("certificate")
+    }
+
+    fn authorize(cert: &Certificate) -> AuthorizedKeys {
+        let keys = AuthorizedKeys::default();
+        let fingerprint = crypto::certificate_fingerprint(cert);
+        keys.write().unwrap().insert(fingerprint, "peer".to_owned());
+        keys
+    }
+
+    async fn loopback() -> (ArcListener, SocketAddr) {
+        let listener = listen(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .expect("listen");
+        let addr = listener.addr().await.expect("addr");
+        (listener, addr)
+    }
+
+    /// This is what a peer finds when it continues after it was frozen: the
+    /// beginning of handshakes whose other end gave up long ago.
+    #[tokio::test]
+    async fn abandoned_handshakes_do_not_delay_others() {
+        LocalSet::new()
+            .run_until(async {
+                let (client, server) = (certificate(), certificate());
+                let (listener, addr) = loopback().await;
+                let mut listener =
+                    LanMouseListener::with_listener(listener, server.clone(), authorize(&client));
+
+                let mut abandoned = vec![];
+                for _ in 0..5 {
+                    let socket = UdpSocket::bind("127.0.0.1:0").await.expect("bind");
+                    // a handshake record without content
+                    let mut record = vec![HANDSHAKE_RECORD, 0xfe, 0xfd];
+                    record.extend([0; 10]);
+                    socket.send_to(&record, addr).await.expect("send");
+                    abandoned.push(socket);
+                }
+
+                let start = Instant::now();
+                let connected = connect(addr, client.clone(), authorize(&server)).await;
+                assert!(connected.is_ok());
+                assert!(start.elapsed() < Duration::from_secs(2));
+                let event = timeout(Duration::from_secs(1), listener.next()).await;
+                let Ok(Some(ListenEvent::Accept { fingerprint, .. })) = event else {
+                    panic!("connection was not reported");
+                };
+                assert_eq!(fingerprint, crypto::certificate_fingerprint(&client));
+                listener.terminate().await;
+            })
+            .await;
+    }
+
+    async fn wait_until_alive(connection: &LanMouseConnection, handle: ClientHandle) {
+        let alive = async {
+            while !connection.link(handle).alive {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        timeout(Duration::from_secs(3), alive)
+            .await
+            .expect("peer must answer");
+    }
+
+    #[tokio::test]
+    async fn closed_connection_can_be_replaced() {
+        LocalSet::new()
+            .run_until(async {
+                let (client, server) = (certificate(), certificate());
+                let (listener, addr) = loopback().await;
+                let mut listener =
+                    LanMouseListener::with_listener(listener, server.clone(), authorize(&client));
+                spawn_local(async move {
+                    while let Some(event) = listener.next().await {
+                        if let ListenEvent::Msg {
+                            event: ProtoEvent::Ping,
+                            addr,
+                        } = event
+                        {
+                            listener.reply(addr, ProtoEvent::Pong(true)).await;
+                        }
+                    }
+                });
+
+                let clients = ClientManager::default();
+                let handle = clients.add_with_config(ConfigClient {
+                    ips: HashSet::from([addr.ip()]),
+                    hostname: None,
+                    port: addr.port(),
+                    pos: lan_mouse_ipc::Position::Left,
+                    active: true,
+                    enter_hook: None,
+                    leave_hook: None,
+                });
+                let (rejected_tx, _rejected_rx) = channel();
+                let connection =
+                    LanMouseConnection::new(client, clients, authorize(&server), rejected_tx);
+                let enter = ProtoEvent::Enter(lan_mouse_proto::Position::Right);
+
+                // sending does not connect
+                assert!(connection.send(enter, handle).await.is_err());
+                assert!(!connection.link(handle).connecting);
+
+                assert!(connection.connect(handle));
+                assert!(connection.link(handle).connecting);
+                wait_until_alive(&connection, handle).await;
+                assert!(connection.send(enter, handle).await.is_ok());
+
+                connection.close(handle);
+                let link = connection.link(handle);
+                assert!(link.connected_since.is_none() && !link.alive);
+                assert!(connection.send(enter, handle).await.is_err());
+
+                // the end of the old connection does not affect the new one
+                assert!(connection.connect(handle));
+                wait_until_alive(&connection, handle).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert!(connection.link(handle).alive);
+
+                // an attempt which was given up does not leave a connection
+                connection.forget(handle);
+                assert!(connection.connect(handle));
+                connection.forget(handle);
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                assert!(connection.link(handle).connected_since.is_none());
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn both_ends_learn_about_a_rejected_client() {
+        LocalSet::new()
+            .run_until(async {
+                let (client, server) = (certificate(), certificate());
+                let (listener, addr) = loopback().await;
+                let mut listener = LanMouseListener::with_listener(
+                    listener,
+                    server.clone(),
+                    AuthorizedKeys::default(),
+                );
+                let result = connect(addr, client.clone(), authorize(&server)).await;
+                assert!(matches!(result, Err((_, LanMouseConnectionError::Refused))));
+                let event = timeout(Duration::from_secs(1), listener.next()).await;
+                let Ok(Some(ListenEvent::Rejected { fingerprint })) = event else {
+                    panic!("rejection was not reported");
+                };
+                assert_eq!(fingerprint, crypto::certificate_fingerprint(&client));
+                listener.terminate().await;
+            })
+            .await;
+    }
 }

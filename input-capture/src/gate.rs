@@ -8,6 +8,9 @@
 //! stops, whoever notices first (the interception callback or a watchdog
 //! thread) releases the capture without the consumer's help.
 //!
+//! A position is closed until the consumer opens it. Crossing a closed position
+//! is reported, but leaves local input alone.
+//!
 //! Every capture session has a generation, so that events and release requests
 //! belonging to an older session cannot affect a newer one.
 //!
@@ -57,6 +60,18 @@ pub(crate) struct Queued {
     event: CaptureEvent,
 }
 
+pub(crate) const POSITIONS: [Position; 4] = [
+    Position::Left,
+    Position::Right,
+    Position::Top,
+    Position::Bottom,
+];
+
+/// flag of a position in a set of positions
+fn bit(pos: Position) -> u8 {
+    1 << encode(0, pos)
+}
+
 fn encode(generation: u64, pos: Position) -> u64 {
     let pos = match pos {
         Position::Left => 0,
@@ -95,6 +110,10 @@ pub(crate) struct Gate {
     failure: AtomicU8,
     failure_reported: AtomicBool,
     positions: AtomicU8,
+    /// positions which may be captured
+    open: AtomicU8,
+    /// closed positions crossed since the consumer last asked
+    crossed: AtomicU8,
     release_bind: [AtomicU64; KEY_WORDS],
     waker: AtomicWaker,
 }
@@ -112,6 +131,8 @@ impl Gate {
             failure: Default::default(),
             failure_reported: Default::default(),
             positions: Default::default(),
+            open: Default::default(),
+            crossed: Default::default(),
             release_bind: Default::default(),
             waker: Default::default(),
         }
@@ -136,13 +157,15 @@ impl Gate {
     }
 
     /// Start a capture session. Refused without a valid lease, so that a hung
-    /// consumer cannot capture local input in the first place.
+    /// consumer cannot capture local input in the first place, and at a closed
+    /// position.
     ///
     /// Must only be called from the interception thread.
     pub(crate) fn grab(&self, pos: Position, now: u64) -> Option<u64> {
         if !self.lease_valid(now)
             || self.failure.load(SeqCst) != 0
             || self.session.load(SeqCst) != 0
+            || !self.is_open(pos)
         {
             return None;
         }
@@ -150,8 +173,20 @@ impl Gate {
         // hide before publishing the session: whoever releases it shows the
         // cursor again, which must happen after this
         self.cursor.hide();
+        self.publish(generation, pos)
+    }
+
+    /// `close` clears the flag before it looks for a session, this stores the
+    /// session before it looks at the flag. So at least one of the two notices
+    /// if a position is closed while it is being grabbed.
+    fn publish(&self, generation: u64, pos: Position) -> Option<u64> {
         self.session.store(encode(generation, pos), SeqCst);
-        Some(generation)
+        if self.is_open(pos) {
+            Some(generation)
+        } else {
+            self.release();
+            None
+        }
     }
 
     pub(crate) fn session(&self) -> Option<(u64, Position)> {
@@ -204,19 +239,47 @@ impl Gate {
         self.waker.wake();
     }
 
-    pub(crate) fn add_position(&self, pos: Position) {
-        self.positions.fetch_or(1 << encode(0, pos), SeqCst);
+    pub(crate) fn is_open(&self, pos: Position) -> bool {
+        self.open.load(SeqCst) & bit(pos) != 0
     }
 
-    pub(crate) fn remove_position(&self, pos: Position) {
-        self.positions.fetch_and(!(1 << encode(0, pos)), SeqCst);
-        if matches!(self.session(), Some((_, p)) if p == pos) {
-            self.release();
+    pub(crate) fn set_open(&self, pos: Position, open: bool) {
+        if open {
+            self.open.fetch_or(bit(pos), SeqCst);
+        } else {
+            self.open.fetch_and(!bit(pos), SeqCst);
+            // even if the consumer has not heard of this session yet
+            if matches!(self.session(), Some((_, p)) if p == pos) {
+                self.release();
+            }
         }
     }
 
+    /// Tell the consumer that a closed position was crossed. Repeated crossings
+    /// are merged until it takes notice.
+    pub(crate) fn report_crossing(&self, pos: Position) {
+        self.crossed.fetch_or(bit(pos), SeqCst);
+        self.waker.wake();
+    }
+
+    fn take_crossing(&self) -> Option<Position> {
+        let crossed = self.crossed.load(SeqCst);
+        let pos = POSITIONS.into_iter().find(|&p| crossed & bit(p) != 0)?;
+        self.crossed.fetch_and(!bit(pos), SeqCst);
+        Some(pos)
+    }
+
+    pub(crate) fn add_position(&self, pos: Position) {
+        self.positions.fetch_or(bit(pos), SeqCst);
+    }
+
+    pub(crate) fn remove_position(&self, pos: Position) {
+        self.positions.fetch_and(!bit(pos), SeqCst);
+        self.set_open(pos, false);
+    }
+
     pub(crate) fn has_position(&self, pos: Position) -> bool {
-        self.positions.load(SeqCst) & (1 << encode(0, pos)) != 0
+        self.positions.load(SeqCst) & bit(pos) != 0
     }
 
     pub(crate) fn set_release_bind(&self, codes: impl IntoIterator<Item = u32>) {
@@ -248,6 +311,9 @@ impl Gate {
                 false => Poll::Ready(Some(Err(failure))),
                 true => Poll::Pending,
             };
+        }
+        if let Some(pos) = self.take_crossing() {
+            return Poll::Ready(Some(Ok((pos, CaptureEvent::Crossed))));
         }
         loop {
             match rx.poll_recv(cx) {
@@ -461,6 +527,7 @@ mod tests {
         fn new(capacity: usize) -> Self {
             let cursor = FakeCursor::default();
             let gate = Gate::new(Box::new(cursor.clone()));
+            gate.set_open(Position::Left, true);
             let (tx, rx) = mpsc::channel(capacity);
             Self {
                 gate,
@@ -655,6 +722,68 @@ mod tests {
         assert_eq!(f.poll(), ready(CaptureEvent::Begin));
         f.gate.release_by_consumer();
         assert_eq!(f.poll(), Poll::Pending);
+    }
+
+    #[test]
+    fn closed_position_reports_crossings_without_capturing() {
+        let mut f = Fixture::new(8);
+        f.gate.renew(0);
+        f.gate.set_open(Position::Left, false);
+        assert_eq!(f.poll(), Poll::Pending);
+        for now in 1..100 {
+            assert_eq!(f.gate.grab(Position::Left, now), None);
+            f.gate.report_crossing(Position::Left);
+        }
+        assert_eq!(f.cursor.hidden(), 0);
+        assert!(f.woken.0.load(SeqCst));
+        // merged into one
+        assert_eq!(f.poll(), ready(CaptureEvent::Crossed));
+        assert_eq!(f.poll(), Poll::Pending);
+        // and usable again once opened
+        f.gate.set_open(Position::Left, true);
+        f.grab(100);
+        assert_eq!(f.poll(), ready(CaptureEvent::Begin));
+    }
+
+    #[test]
+    fn closing_releases_a_capture_the_consumer_has_not_heard_of() {
+        let mut f = Fixture::new(8);
+        f.gate.renew(0);
+        f.grab(1);
+        f.gate.set_open(Position::Left, false);
+        assert_eq!(f.gate.session(), None);
+        assert_eq!(f.cursor.hidden(), 0);
+        // its `Begin` never arrives
+        assert_eq!(f.poll(), ready(CaptureEvent::Released));
+        assert_eq!(f.poll(), Poll::Pending);
+    }
+
+    #[test]
+    fn position_closed_in_the_middle_of_a_grab_is_not_captured() {
+        let f = Fixture::new(8);
+        // the grab has passed all checks and hidden the cursor ...
+        f.gate.cursor.hide();
+        // ... when the consumer closes the position and finds no session
+        f.gate.set_open(Position::Left, false);
+        assert_eq!(f.gate.publish(1, Position::Left), None);
+        assert_eq!(f.gate.session(), None);
+        assert_eq!(f.cursor.hidden(), 0);
+    }
+
+    #[test]
+    fn concurrent_closing_never_leaves_a_capture_behind() {
+        let cursor = FakeCursor::default();
+        let gate = Arc::new(Gate::new(Box::new(cursor.clone())));
+        gate.renew(0);
+        for _ in 0..500 {
+            gate.set_open(Position::Left, true);
+            std::thread::scope(|s| {
+                s.spawn(|| gate.grab(Position::Left, 1));
+                s.spawn(|| gate.set_open(Position::Left, false));
+            });
+            assert_eq!(gate.session(), None);
+            assert_eq!(cursor.hidden(), 0);
+        }
     }
 
     #[test]

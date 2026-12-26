@@ -341,7 +341,9 @@ Removing an authorization stops input from being sent to that device.
 Authorized devices can be persisted using the configuration file (see [Configuration](#configuration)).
 
 Capture is released by holding the release bind (by default the left `Ctrl`, `Shift`, `Meta` and `Alt` keys),
-and automatically if the other device stops responding.
+and automatically if the other device stops responding. A device can only be entered while it responds: until then,
+moving the pointer against its edge has no effect. Lan Mouse connects to it in the background, at first every second
+and after a longer absence up to once per minute. Moving the pointer against the edge tries again at once.
 
 On macOS the release bind also works while Lan Mouse itself is stuck, and local input is released within a second
 if it stops responding. Capture is also released on secure input (password fields, lock screen), and restarts by
@@ -377,6 +379,13 @@ To do so, use the `daemon` subcommand:
 ```sh
 lan-mouse daemon
 ```
+
+On macOS, this starts a second process, which is the actual daemon. The first one only watches it: if the daemon
+freezes while it captures input, it is killed and started again, so that keyboard, mouse and cursor are usable within
+a second. After more than 4 restarts within 10 minutes, it gives up.
+
+Set the environment variable `LAN_MOUSE_NO_WATCHDOG=1` to run the daemon in a single process without this protection,
+e.g. to stop it in a debugger. It also applies to the daemon started by the GUI.
 </details>
 
 <details>

@@ -24,6 +24,14 @@ pub async fn run(config: Config, _args: TestCaptureArgs) -> Result<(), InputCapt
         input_capture.create(1, Position::Right).await?;
         input_capture.create(2, Position::Top).await?;
         input_capture.create(3, Position::Bottom).await?;
+        for pos in [
+            Position::Left,
+            Position::Right,
+            Position::Top,
+            Position::Bottom,
+        ] {
+            input_capture.set_open(pos, true);
+        }
         input_capture.set_release_bind(&config.release_bind());
         if let Err(e) = do_capture(&mut input_capture).await {
             log::warn!("{e} - recreating capture");
