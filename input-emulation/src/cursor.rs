@@ -158,6 +158,10 @@ impl CursorTracker {
         screen: &impl Screen,
     ) -> Option<Move> {
         let from = self.position(now, screen)?;
+        // Differences of finite numbers may still be too large. All of this is
+        // summed up, so nothing could move the cursor afterwards.
+        let finite = |delta: f64| if delta.is_finite() { delta } else { 0. };
+        let (dx, dy) = (finite(dx), finite(dy));
         let to = self.limit(
             from,
             Point {
@@ -287,6 +291,17 @@ mod tests {
         }
         assert_eq!(to, point(110., 80.));
         assert_eq!(delta, (10, -20));
+    }
+
+    #[test]
+    fn invalid_motion_has_no_lasting_effect() {
+        let mut system = System::new(point(100., 100.), single());
+        system.move_by(0.5, 0.);
+        for invalid in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(system.move_by(invalid, invalid).delta, (0, 0));
+        }
+        let moved = system.move_by(0.5, 3.);
+        assert_eq!((moved.to, moved.delta), (point(101., 103.), (1, 3)));
     }
 
     #[test]

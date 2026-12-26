@@ -11,7 +11,7 @@ use input_capture::{
     WindowIdentifier,
 };
 use input_event::{Event, KeyboardEvent, scancode};
-use lan_mouse_proto::{Capabilities, Frame, Message, ProtoEvent};
+use lan_mouse_proto::{Capabilities, Message, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use tokio::{
     task::{JoinHandle, spawn_local},
@@ -20,7 +20,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    connect::LanMouseConnection,
+    connect::{ConnectionId, LanMouseConnection},
     edges::{Action, Edges},
     latency::{self, Stage},
     peer_health::HEARTBEAT_INTERVAL,
@@ -106,7 +106,7 @@ impl Capture {
             cancellation_token: cancellation_token.clone(),
             edges: Default::default(),
             conn,
-            outbox: None,
+            session: None,
             leaving: vec![],
             next_session: 1,
             event_tx,
@@ -196,6 +196,24 @@ macro_rules! debounce {
     };
 }
 
+/// a session and the connection it belongs to
+struct Session {
+    handle: CaptureHandle,
+    connection: ConnectionId,
+    outbox: Outbox,
+}
+
+/// what a client is told when the capture is released
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Farewell {
+    /// Everything before the end still takes effect.
+    Leave,
+    /// It did not respond, so what it did not receive yet is too late.
+    Abandon,
+    /// nothing, it knows or cannot be reached
+    None,
+}
+
 struct CaptureTask {
     active_client: Option<CaptureHandle>,
     /// when the active client was entered
@@ -204,9 +222,9 @@ struct CaptureTask {
     cancellation_token: CancellationToken,
     conn: LanMouseConnection,
     /// what the active client was sent, if it supports sessions
-    outbox: Option<Outbox>,
+    session: Option<Session>,
     /// sessions whose end was not acknowledged yet
-    leaving: Vec<(CaptureHandle, Outbox)>,
+    leaving: Vec<Session>,
     next_session: u32,
     /// all captures and whether they may be used
     edges: Edges,
@@ -224,7 +242,7 @@ impl CaptureTask {
             self.conn.forget(handle);
         }
         self.edges.remove(handle);
-        self.leaving.retain(|&(h, _)| h != handle);
+        self.leaving.retain(|session| session.handle != handle);
     }
 
     /// Tell the backend at which positions it may capture.
@@ -350,7 +368,7 @@ impl CaptureTask {
         loop {
             let resend = self.next_resend();
             tokio::select! {
-                _ = heartbeat.tick() => self.heartbeat(capture).await?,
+                _ = heartbeat.tick() => self.heartbeat(capture, Instant::now()).await?,
                 event = capture.next() => match event {
                     Some(event) => self.handle_capture_event(capture, event?).await?,
                     None => return Ok(()),
@@ -358,7 +376,7 @@ impl CaptureTask {
                 (handle, message) = self.conn.recv() => {
                     self.handle_message(capture, handle, message).await?
                 },
-                _ = sleep_until(resend) => self.resend(capture).await?,
+                _ = sleep_until(resend) => self.resend(capture, Instant::now()).await?,
                 e = self.request_rx.recv() => match e.expect("channel closed") {
                     CaptureRequest::Reenable => { /* already active */ },
                     CaptureRequest::Release => self.release_capture(capture).await?,
@@ -405,8 +423,9 @@ impl CaptureTask {
             closed,
         } = message
         {
-            self.leaving.retain_mut(|(h, outbox)| {
-                *h != handle || outbox.handle_reply(session, sequence, closed) != Reply::Closed
+            self.leaving.retain_mut(|s| {
+                s.handle != handle
+                    || s.outbox.handle_reply(session, sequence, closed) != Reply::Closed
             });
         }
         if self.active_client.is_some_and(|active| active != handle) {
@@ -426,7 +445,7 @@ impl CaptureTask {
                 sequence,
                 closed,
             } => {
-                let outbox = self.outbox.as_mut();
+                let outbox = self.session.as_mut().map(|s| &mut s.outbox);
                 match outbox.map(|o| o.handle_reply(session, sequence, closed)) {
                     Some(Reply::Entered) => {
                         log::info!("client {handle} acknowledged the connection!");
@@ -436,7 +455,8 @@ impl CaptureTask {
                         log::warn!(
                             "releasing capture: client {handle} does not take input anymore"
                         );
-                        self.release_capture_with(capture, false).await?;
+                        self.release_capture_with(capture, Farewell::None, Instant::now())
+                            .await?;
                     }
                     Some(Reply::Nothing) | None => {}
                 }
@@ -456,31 +476,36 @@ impl CaptureTask {
 
     /// when input has to be sent again
     fn next_resend(&self) -> Option<Instant> {
-        let leaving = self.leaving.iter().map(|(_, outbox)| outbox);
-        let outboxes = self.outbox.iter().chain(leaving);
-        outboxes.filter_map(Outbox::due).min()
+        let sessions = self.session.iter().chain(&self.leaving);
+        sessions.filter_map(|session| session.outbox.due()).min()
     }
 
-    async fn resend(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
-        let now = Instant::now();
-        for (handle, mut outbox) in std::mem::take(&mut self.leaving) {
+    async fn resend(
+        &mut self,
+        capture: &mut InputCapture,
+        now: Instant,
+    ) -> Result<(), CaptureError> {
+        for mut session in std::mem::take(&mut self.leaving) {
             // the client releases everything on its own if this fails
-            let sent = match outbox.resend(now) {
-                Ok(frames) => self.send_frames(frames, handle).await,
+            let sent = match session.outbox.resend(now) {
+                Ok(messages) => self.send_all(messages, &session).await,
                 Err(GaveUp) => false,
             };
             if sent {
-                self.leaving.push((handle, outbox));
+                self.leaving.push(session);
             } else {
+                let handle = session.handle;
                 log::debug!("client {handle} did not acknowledge the end of a capture");
             }
         }
-        let Some((handle, outbox)) = self.active_client.zip(self.outbox.as_mut()) else {
+        let Some(session) = self.session.as_mut() else {
             return Ok(());
         };
-        let sent = match outbox.resend(now) {
-            Ok(frames) => self.send_frames(frames, handle).await,
-            Err(GaveUp) => false,
+        let handle = session.handle;
+        let messages = session.outbox.resend(now);
+        let sent = match (messages, &self.session) {
+            (Ok(messages), Some(session)) => self.send_all(messages, session).await,
+            _ => false,
         };
         if !sent {
             log::warn!("releasing capture: client {handle} does not receive input");
@@ -490,9 +515,11 @@ impl CaptureTask {
     }
 
     /// Returns whether all of them were sent.
-    async fn send_frames(&self, frames: Vec<Frame>, handle: CaptureHandle) -> bool {
-        for frame in frames {
-            if let Err(e) = self.conn.send(Message::Frame(frame), handle).await {
+    async fn send_all(&self, messages: Vec<Message>, session: &Session) -> bool {
+        let handle = session.handle;
+        for message in messages {
+            let sent = self.conn.send_on(session.connection, message, handle);
+            if let Err(e) = sent.await {
                 log::debug!("failed to send to client {handle}: {e}");
                 return false;
             }
@@ -500,8 +527,11 @@ impl CaptureTask {
         true
     }
 
-    async fn heartbeat(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
-        let now = Instant::now();
+    async fn heartbeat(
+        &mut self,
+        capture: &mut InputCapture,
+        now: Instant,
+    ) -> Result<(), CaptureError> {
         self.edges.begin_check(now);
         for handle in self.edges.outgoing() {
             let captured = self.active_client == Some(handle);
@@ -512,7 +542,8 @@ impl CaptureTask {
                 log::warn!("releasing capture: client {handle} stopped responding");
                 // local input first, then what may take longer
                 self.sync_open(capture);
-                self.release_capture(capture).await?;
+                self.release_capture_with(capture, Farewell::Abandon, now)
+                    .await?;
             }
             match action {
                 Action::None => {}
@@ -534,12 +565,14 @@ impl CaptureTask {
         let Some(handle) = self.active_client else {
             return Ok(());
         };
-        let held = self.outbox.as_ref().map(Outbox::held);
-        for message in [Some(ProtoEvent::Ping.into()), held].into_iter().flatten() {
-            if let Err(e) = self.conn.send(message, handle).await {
-                log::warn!("releasing capture: {e}");
-                return self.release_failed(capture, handle).await;
-            }
+        let mut sent = self.conn.send(ProtoEvent::Ping, handle).await;
+        if let (Ok(()), Some(session)) = (&sent, &self.session) {
+            let held = session.outbox.held();
+            sent = self.conn.send_on(session.connection, held, handle).await;
+        }
+        if let Err(e) = sent {
+            log::warn!("releasing capture: {e}");
+            return self.release_failed(capture, handle).await;
         }
         Ok(())
     }
@@ -595,24 +628,38 @@ impl CaptureTask {
             .conn
             .capabilities(handle)
             .contains(Capabilities::SESSIONS);
+        let connection = self.conn.id(handle).filter(|_| sessions);
         let (now, clock) = (Instant::now(), latency::clock_micros());
         let mut entered = None;
-        let message = match event {
+        // `None` for the old format
+        let mut on = None;
+        let message: Message = match event {
             CaptureEvent::Released | CaptureEvent::Crossed => unreachable!("handled above"),
-            CaptureEvent::Begin if sessions => {
-                let session = self.next_session;
-                self.next_session += 1;
-                let (outbox, frame) = Outbox::enter(session, opposite_pos, now, clock);
-                entered = Some(outbox);
-                Message::Frame(frame)
-            }
-            CaptureEvent::Begin => ProtoEvent::Enter(opposite_pos).into(),
+            CaptureEvent::Begin => match connection {
+                Some(connection) => {
+                    self.repeat_before_entering(handle, now).await;
+                    let session = self.next_session;
+                    self.next_session += 1;
+                    let (outbox, frame) = Outbox::enter(session, opposite_pos, now, clock);
+                    entered = Some(Session {
+                        handle,
+                        connection,
+                        outbox,
+                    });
+                    on = Some(connection);
+                    Message::Frame(frame)
+                }
+                None => ProtoEvent::Enter(opposite_pos).into(),
+            },
             // left over from a capture which was released in the meantime
             CaptureEvent::Input(_) if self.active_client != Some(handle) => return Ok(()),
-            CaptureEvent::Input(e) => match (&mut self.outbox, self.state) {
+            CaptureEvent::Input(e) => match (&mut self.session, self.state) {
                 // `Enter` is sent again until it is received, and before the input
-                (Some(outbox), _) => match outbox.input(e, now, clock) {
-                    Some(frame) => Message::Frame(frame),
+                (Some(session), _) => match session.outbox.input(e, now, clock) {
+                    Some(frame) => {
+                        on = Some(session.connection);
+                        Message::Frame(frame)
+                    }
                     None => return Ok(()),
                 },
                 // connection not acknowledged, repeat `Enter` event
@@ -621,7 +668,11 @@ impl CaptureTask {
             },
         };
 
-        if let Err(e) = self.conn.send(message, handle).await {
+        let sent = match on {
+            Some(connection) => self.conn.send_on(connection, message, handle).await,
+            None => self.conn.send(message, handle).await,
+        };
+        if let Err(e) = sent {
             const DUR: Duration = Duration::from_millis(500);
             debounce!(PREV_LOG, DUR, log::warn!("releasing capture: {e}"));
             return self.release_failed(capture, handle).await;
@@ -634,8 +685,8 @@ impl CaptureTask {
         let activated = Some(handle) != self.active_client;
         if event == CaptureEvent::Begin && (activated || entered.is_some()) {
             // it does not have to release anything of an earlier session anymore
-            self.leaving.retain(|&(h, _)| h != handle);
-            self.outbox = entered;
+            self.leaving.retain(|session| session.handle != handle);
+            self.session = entered;
             self.state = State::WaitingForAck;
             self.active_client.replace(handle);
             self.active_since = Instant::now();
@@ -646,6 +697,15 @@ impl CaptureTask {
             }
         }
         Ok(())
+    }
+
+    /// A new session ends the previous one, so what got lost of it has to be sent
+    /// again before.
+    async fn repeat_before_entering(&self, handle: CaptureHandle, now: Instant) {
+        for session in self.leaving.iter().filter(|s| s.handle == handle) {
+            let messages = session.outbox.last_chance(now);
+            self.send_all(messages, session).await;
+        }
     }
 
     /// The user pushed against an edge at which nothing may be captured.
@@ -670,19 +730,22 @@ impl CaptureTask {
     ) -> Result<(), CaptureError> {
         self.edges.fail(handle, Instant::now());
         self.sync_open(capture);
-        self.release_capture_with(capture, false).await
+        self.release_capture_with(capture, Farewell::None, Instant::now())
+            .await
     }
 
     async fn release_capture(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
-        self.release_capture_with(capture, true).await
+        self.release_capture_with(capture, Farewell::Leave, Instant::now())
+            .await
     }
 
     async fn release_capture_with(
         &mut self,
         capture: &mut InputCapture,
-        notify_peer: bool,
+        farewell: Farewell,
+        now: Instant,
     ) -> Result<(), CaptureError> {
-        let outbox = self.outbox.take();
+        let session = self.session.take();
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
             // Surface the leave to the service layer so it can fire
@@ -692,18 +755,24 @@ impl CaptureTask {
             self.event_tx
                 .send(ICaptureEvent::ClientLeft(handle))
                 .expect("channel closed");
-            if !notify_peer {
+            if farewell == Farewell::None {
                 capture.take_pressed_keys();
                 return capture.release().await;
             }
-            if let Some(mut outbox) = outbox {
+            if let Some(mut session) = session {
                 // This releases what is held. Repeated in the background until
                 // the client has received it, local input does not wait for that.
                 capture.take_pressed_keys();
-                log::info!("sending Leave event to client {handle}");
-                let frames = outbox.leave(Instant::now(), latency::clock_micros());
-                if self.send_frames(frames, handle).await {
-                    self.leaving.push((handle, outbox));
+                log::info!("telling client {handle} that the capture is over ({farewell:?})");
+                let messages = match farewell {
+                    Farewell::Abandon => vec![session.outbox.abandon(now)],
+                    _ => {
+                        let frames = session.outbox.leave(now, latency::clock_micros());
+                        frames.into_iter().map(Message::Frame).collect()
+                    }
+                };
+                if self.send_all(messages, &session).await {
+                    self.leaving.push(session);
                 }
                 return capture.release().await;
             }
@@ -806,5 +875,250 @@ impl<T> Drop for DropGuard<T> {
         self.tx
             .send(self.on_drop.take().expect("item"))
             .expect("channel closed");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{listen::tests::received, session::Inbox};
+    use input_event::PointerEvent;
+    use std::future::Future;
+    use tokio::task::LocalSet;
+    use webrtc_util::Conn;
+
+    const MS: Duration = Duration::from_millis(1);
+    const A: u32 = scancode::Linux::KeyA as u32;
+
+    type ArcConn = Arc<dyn Conn + Send + Sync>;
+
+    /// The real task with a capture which does nothing, and a connection without
+    /// a network.
+    struct Test {
+        task: CaptureTask,
+        capture: InputCapture,
+        handle: CaptureHandle,
+        start: Instant,
+        /// other end of the connection
+        peer: ArcConn,
+        _events: Receiver<ICaptureEvent>,
+        _requests: Sender<CaptureRequest>,
+    }
+
+    impl Test {
+        async fn new() -> Self {
+            let backend = Some(input_capture::Backend::Dummy);
+            let window = Arc::new(Mutex::new(None));
+            let mut capture = InputCapture::new(backend, window.clone())
+                .await
+                .expect("dummy");
+            let (conn, handle) = LanMouseConnection::unconnected();
+            let start = Instant::now();
+            let peer = conn.replace(handle, start);
+            capture.create(handle, Position::Left).await.unwrap();
+            let mut edges = Edges::default();
+            edges.add(handle, Position::Left, CaptureType::Default);
+            let (event_tx, _events) = channel();
+            let (_requests, request_rx) = channel();
+            let mut test = Self {
+                task: CaptureTask {
+                    active_client: None,
+                    active_since: start,
+                    backend,
+                    cancellation_token: CancellationToken::new(),
+                    conn,
+                    session: None,
+                    leaving: vec![],
+                    next_session: 1,
+                    edges,
+                    event_tx,
+                    release_bind: Rc::new(RefCell::new(vec![scancode::Linux::KeyLeftCtrl])),
+                    request_rx,
+                    state: Default::default(),
+                    window_identifier: window,
+                    notify_startup: None,
+                },
+                capture,
+                handle,
+                start,
+                peer,
+                _events,
+                _requests,
+            };
+            // the peer has responded, so this opens the edge
+            test.heartbeat(0).await;
+            test
+        }
+
+        async fn heartbeat(&mut self, ms: u32) {
+            let now = self.start + MS * ms;
+            self.task.heartbeat(&mut self.capture, now).await.unwrap();
+        }
+
+        async fn resend(&mut self, ms: u32) {
+            let now = self.start + MS * ms;
+            self.task.resend(&mut self.capture, now).await.unwrap();
+        }
+
+        async fn event(&mut self, event: CaptureEvent) {
+            let event = (self.handle, event);
+            let capture = &mut self.capture;
+            self.task
+                .handle_capture_event(capture, event)
+                .await
+                .unwrap();
+        }
+
+        async fn enter(&mut self) {
+            self.event(CaptureEvent::Begin).await;
+            assert_eq!(self.task.active_client, Some(self.handle));
+            self.task.active_since = self.start;
+        }
+
+        async fn key(&mut self, state: u8) {
+            let key = KeyboardEvent::Key {
+                time: 0,
+                key: A,
+                state,
+            };
+            self.event(CaptureEvent::Input(Event::Keyboard(key))).await;
+        }
+
+        async fn release(&mut self) {
+            self.task.release_capture(&mut self.capture).await.unwrap();
+        }
+
+        async fn reply(&mut self, message: Message) {
+            let capture = &mut self.capture;
+            self.task
+                .handle_message(capture, self.handle, message)
+                .await
+                .unwrap();
+        }
+    }
+
+    /// the events of all frames
+    fn events(messages: &[Message]) -> Vec<Option<ProtoEvent>> {
+        let frames = messages.iter().filter_map(|m| match m {
+            Message::Frame(frame) => Some(frame.event),
+            _ => None,
+        });
+        frames.collect()
+    }
+
+    fn run(test: impl Future<Output = ()>) {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime")
+            .block_on(LocalSet::new().run_until(test));
+    }
+
+    #[test]
+    fn old_input_is_not_sent_after_a_release_because_of_silence() {
+        run(async {
+            let mut test = Test::new().await;
+            let mut inbox = Inbox::default();
+            let mut delivered = vec![];
+            test.enter().await;
+            for message in received(&test.peer) {
+                let Message::Frame(frame) = message else {
+                    panic!("{message:?}");
+                };
+                let reply = inbox.receive(frame, test.start, &mut delivered);
+                test.reply(reply.expect("reply")).await;
+            }
+            assert_eq!(delivered.len(), 1);
+
+            // the network stops working, so this is lost
+            test.key(1).await;
+            test.key(0).await;
+            assert_eq!(events(&received(&test.peer)).len(), 2);
+            test.heartbeat(700).await;
+            assert_eq!(test.task.active_client, None);
+
+            // and works again
+            let mut released = false;
+            for ms in (700..1_600).step_by(100) {
+                test.resend(ms).await;
+                for message in received(&test.peer) {
+                    match message {
+                        Message::Received {
+                            session,
+                            sequence,
+                            closed: true,
+                        } => {
+                            let (reply, ended) = inbox.abandoned(session, sequence);
+                            released |= ended;
+                            test.reply(reply).await;
+                        }
+                        Message::Event(ProtoEvent::Ping) => {}
+                        message => panic!("sent after the release: {message:?}"),
+                    }
+                }
+            }
+            assert!(released && test.task.leaving.is_empty());
+        });
+    }
+
+    #[test]
+    fn end_of_a_session_is_not_sent_on_another_connection() {
+        run(async {
+            let mut test = Test::new().await;
+            test.enter().await;
+            test.key(1).await;
+            test.release().await;
+            assert_eq!(test.task.leaving.len(), 1);
+            let peer = test.task.conn.replace(test.handle, test.start);
+            // everything is due
+            test.resend(600).await;
+            assert_eq!(received(&peer), []);
+            assert!(test.task.leaving.is_empty());
+        });
+    }
+
+    #[test]
+    fn session_does_not_go_on_with_another_connection() {
+        run(async {
+            for heartbeat in [false, true] {
+                let mut test = Test::new().await;
+                test.enter().await;
+                let peer = test.task.conn.replace(test.handle, test.start);
+                match heartbeat {
+                    true => test.heartbeat(100).await,
+                    false => test.key(1).await,
+                }
+                assert_eq!(test.task.active_client, None);
+                let ping = Message::Event(ProtoEvent::Ping);
+                assert!(received(&peer).iter().all(|&message| message == ping));
+            }
+        });
+    }
+
+    #[test]
+    fn lost_input_is_repeated_before_entering_again() {
+        run(async {
+            let mut test = Test::new().await;
+            test.enter().await;
+            test.key(1).await;
+            test.key(0).await;
+            test.event(CaptureEvent::Input(Event::Pointer(PointerEvent::Motion {
+                time: 0,
+                dx: 1.,
+                dy: 0.,
+            })))
+            .await;
+            test.release().await;
+            let mut before = events(&received(&test.peer));
+            // motion is part of the frame after it
+            before.retain(Option::is_some);
+            assert_eq!(before.len(), 4);
+
+            test.enter().await;
+            let after = events(&received(&test.peer));
+            assert_eq!(after[..4], before);
+            assert_eq!(after[4..], before[..1], "the new session");
+            assert!(test.task.leaving.is_empty());
+        });
     }
 }

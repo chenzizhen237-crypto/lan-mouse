@@ -170,8 +170,13 @@ pub(crate) async fn connect(
     }
 }
 
+/// Distinguishes a connection from earlier and later ones to the same peer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ConnectionId(u64);
+
 /// a connection to the peer of a client
 struct Peer {
+    id: ConnectionId,
     conn: ArcConn,
     addr: SocketAddr,
     fingerprint: String,
@@ -275,7 +280,7 @@ impl Shared {
             self.connecting.borrow_mut().remove(&handle);
         }
         match result {
-            Ok(connected) if current => self.connected(handle, connected),
+            Ok(connected) if current => self.connected(handle, connected, ConnectionId(attempt)),
             Ok(connected) => close_in_background(connected.conn),
             Err(LanMouseConnectionError::Refused) if current => {
                 self.refused.borrow_mut().insert(handle);
@@ -284,7 +289,7 @@ impl Shared {
         }
     }
 
-    fn connected(self: &Rc<Self>, handle: ClientHandle, connected: Connected) {
+    fn connected(self: &Rc<Self>, handle: ClientHandle, connected: Connected, id: ConnectionId) {
         let Connected {
             conn,
             addr,
@@ -296,6 +301,7 @@ impl Shared {
         // not before it says so on this connection
         self.client_manager.set_alive(handle, false);
         let peer = Peer {
+            id,
             conn: conn.clone(),
             addr,
             fingerprint,
@@ -508,17 +514,41 @@ impl LanMouseConnection {
             .map_or(Capabilities::NONE, |peer| peer.capabilities)
     }
 
+    pub(crate) fn id(&self, handle: ClientHandle) -> Option<ConnectionId> {
+        self.shared.peers.borrow().get(&handle).map(|peer| peer.id)
+    }
+
+    /// Send on whichever connection there is.
     pub(crate) async fn send(
         &self,
         message: impl Into<Message>,
         handle: ClientHandle,
     ) -> Result<(), LanMouseConnectionError> {
-        let message = message.into();
+        self.send_if(message.into(), handle, |_| true).await
+    }
+
+    /// Send on this connection, but not on a later one.
+    pub(crate) async fn send_on(
+        &self,
+        id: ConnectionId,
+        message: Message,
+        handle: ClientHandle,
+    ) -> Result<(), LanMouseConnectionError> {
+        self.send_if(message, handle, |current| current == id).await
+    }
+
+    async fn send_if(
+        &self,
+        message: Message,
+        handle: ClientHandle,
+        accept: impl Fn(ConnectionId) -> bool,
+    ) -> Result<(), LanMouseConnectionError> {
         let shared = &self.shared;
         let (conn, fingerprint) = {
             let peers = shared.peers.borrow();
             let peer = peers
                 .get(&handle)
+                .filter(|peer| accept(peer.id))
                 .ok_or(LanMouseConnectionError::NotConnected)?;
             (peer.conn.clone(), peer.fingerprint.clone())
         };
@@ -545,6 +575,46 @@ impl LanMouseConnection {
         }
         log::trace!("{message:?} >->->->->- client {handle}");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl LanMouseConnection {
+    /// There is a client, but no connection to it.
+    pub(crate) fn unconnected() -> (Self, ClientHandle) {
+        let name = vec!["ignored".to_owned()];
+        let cert = Certificate::generate_self_signed(name).expect("certificate");
+        let clients = ClientManager::default();
+        let handle = clients.add_client();
+        let authorized_keys = AuthorizedKeys::default();
+        let peer = ("fingerprint".to_owned(), "peer".to_owned());
+        authorized_keys.write().unwrap().extend([peer]);
+        let (rejected_tx, _) = channel();
+        let connection = Self::new(cert, clients, authorized_keys, rejected_tx);
+        (connection, handle)
+    }
+
+    /// Replace the connection to a client by one without a network, whose other
+    /// end is returned. The peer supports everything, and has responded at `now`.
+    pub(crate) fn replace(&self, handle: ClientHandle, now: Instant) -> ArcConn {
+        let shared = &self.shared;
+        let (conn, other) = webrtc_util::conn::conn_pipe::pipe();
+        let id = shared.next_attempt.get();
+        shared.next_attempt.set(id + 1);
+        let addr = SocketAddr::from(([127, 0, 0, 1], 1));
+        let peer = Peer {
+            id: ConnectionId(id),
+            conn: Arc::new(conn),
+            addr,
+            fingerprint: "fingerprint".to_owned(),
+            since: now,
+            last_heard: Some(now),
+            capabilities: Capabilities::ALL,
+        };
+        shared.peers.borrow_mut().insert(handle, peer);
+        shared.client_manager.set_active_addr(handle, Some(addr));
+        shared.client_manager.set_alive(handle, true);
+        Arc::new(other)
     }
 }
 

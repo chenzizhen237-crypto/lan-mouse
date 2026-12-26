@@ -9,6 +9,8 @@
 //!   the events before it, so that a click does not end up somewhere else.
 //! - A session which is over never comes back. Whatever arrives late is ignored,
 //!   and the sender is told so.
+//! - After leaving, input which is older than [`LATE`] does not take effect
+//!   anymore. The session is abandoned then, which only releases what is held.
 //! - All of this is limited in time. The sender gives up after [`GIVE_UP`], the
 //!   receiver releases everything after [`SESSION_TIMEOUT`] without a sign of the
 //!   session, even if the peer itself still responds.
@@ -33,6 +35,9 @@ const RESEND_INTERVAL: Duration = Duration::from_millis(100);
 const MAX_RESEND: usize = 16;
 /// An event which was not acknowledged for this long never will be.
 const GIVE_UP: Duration = Duration::from_secs(1);
+/// Nobody expects input to have an effect after this time, if they do something
+/// else in the meantime. This is enough to send an event three times.
+pub(crate) const LATE: Duration = Duration::from_millis(300);
 /// limits how many events may be on their way
 const WINDOW: usize = 1024;
 /// End a session after this much silence. The sender reports what is held every
@@ -89,6 +94,14 @@ pub(crate) struct Outbox {
     unacknowledged: VecDeque<Unacknowledged>,
     held: BTreeSet<u32>,
     entered: bool,
+    left: bool,
+    abandoned: Option<Abandoned>,
+}
+
+#[derive(Debug)]
+struct Abandoned {
+    since: Instant,
+    last_sent: Instant,
 }
 
 /// what a reply means for a session
@@ -114,6 +127,8 @@ impl Outbox {
             unacknowledged: VecDeque::new(),
             held: BTreeSet::new(),
             entered: false,
+            left: false,
+            abandoned: None,
         };
         let frame = outbox.reliable(ProtoEvent::Enter(pos), now, clock);
         (outbox, frame)
@@ -159,13 +174,37 @@ impl Outbox {
         changed.then(|| self.reliable(ProtoEvent::Input(event), now, clock))
     }
 
-    /// End the session. Nothing is held afterwards.
+    /// End the session. Nothing is held afterwards. Everything before still
+    /// takes effect, unless it takes longer than [`LATE`].
     pub(crate) fn leave(&mut self, now: Instant, clock: u32) -> Vec<Frame> {
+        self.left = true;
         let releases = std::mem::take(&mut self.held).into_iter().map(release);
         releases
             .map(ProtoEvent::Input)
             .chain([ProtoEvent::Leave(0)])
             .map(|event| self.reliable(event, now, clock))
+            .collect()
+    }
+
+    /// End the session at once: the peer releases everything, and ignores what
+    /// it has not received or what still waits for something else.
+    pub(crate) fn abandon(&mut self, now: Instant) -> Message {
+        self.unacknowledged.clear();
+        self.held.clear();
+        self.abandoned = Some(Abandoned {
+            since: now,
+            last_sent: now,
+        });
+        closed(self.session, self.sequence)
+    }
+
+    /// What to send again right before another session begins, because it is too
+    /// late afterwards.
+    pub(crate) fn last_chance(&self, now: Instant) -> Vec<Message> {
+        let frames = self.unacknowledged.iter().take(MAX_RESEND);
+        frames
+            .take_while(|u| now.saturating_duration_since(u.first_sent) < LATE)
+            .map(|u| Message::Frame(u.frame))
             .collect()
     }
 
@@ -193,17 +232,31 @@ impl Outbox {
     /// when to call [`Outbox::resend`]
     pub(crate) fn due(&self) -> Option<Instant> {
         let resend = self.unacknowledged.iter().take(MAX_RESEND);
-        resend.map(|u| u.last_sent + RESEND_INTERVAL).min()
+        let abandoned = self.abandoned.iter().map(|a| a.last_sent);
+        let last_sent = resend.map(|u| u.last_sent).chain(abandoned).min();
+        last_sent.map(|last_sent| last_sent + RESEND_INTERVAL)
     }
 
-    /// frames to send again now
-    pub(crate) fn resend(&mut self, now: Instant) -> Result<Vec<Frame>, GaveUp> {
+    /// what to send again now
+    pub(crate) fn resend(&mut self, now: Instant) -> Result<Vec<Message>, GaveUp> {
+        if let Some(abandoned) = &mut self.abandoned {
+            if now.saturating_duration_since(abandoned.since) >= GIVE_UP {
+                return Err(GaveUp);
+            }
+            if now.saturating_duration_since(abandoned.last_sent) < RESEND_INTERVAL {
+                return Ok(vec![]);
+            }
+            abandoned.last_sent = now;
+            return Ok(vec![closed(self.session, self.sequence)]);
+        }
         let Some(oldest) = self.unacknowledged.front() else {
             return Ok(vec![]);
         };
-        if now.saturating_duration_since(oldest.first_sent) >= GIVE_UP
-            || self.unacknowledged.len() > WINDOW
-        {
+        let age = now.saturating_duration_since(oldest.first_sent);
+        if self.left && age >= LATE {
+            return Ok(vec![self.abandon(now)]);
+        }
+        if age >= GIVE_UP || self.unacknowledged.len() > WINDOW {
             return Err(GaveUp);
         }
         Ok(self
@@ -213,7 +266,7 @@ impl Outbox {
             .filter(|u| now.saturating_duration_since(u.last_sent) >= RESEND_INTERVAL)
             .map(|u| {
                 u.last_sent = now;
-                u.frame
+                Message::Frame(u.frame)
             })
             .collect())
     }
@@ -391,13 +444,28 @@ impl Inbox {
         expired && self.close()
     }
 
+    /// The peer has abandoned a session, see [`Outbox::abandon`]. Returns the
+    /// reply, and whether everything has to be released.
+    pub(crate) fn abandoned(&mut self, session: u32, sequence: u32) -> (Message, bool) {
+        let ended = session >= self.session && self.close();
+        // even if the beginning of it still arrives
+        self.session = self.session.max(session);
+        (closed(session, sequence), ended)
+    }
+
+    /// Whether there has been a session.
+    pub(crate) fn used(&self) -> bool {
+        self.session > 0
+    }
+
     /// End the session, if there is one. Returns whether there was.
     pub(crate) fn close(&mut self) -> bool {
         self.open.take().is_some()
     }
 }
 
-fn closed(session: u32, sequence: u32) -> Message {
+/// The session is over.
+pub(crate) fn closed(session: u32, sequence: u32) -> Message {
     Message::Received {
         session,
         sequence,
@@ -457,6 +525,8 @@ mod tests {
 
     struct Direction {
         script: Vec<Fate>,
+        /// loses everything
+        down: bool,
         sent: usize,
         /// time of arrival, order of sending, number of the copy
         packets: BTreeMap<(Instant, usize, u8), Message>,
@@ -466,6 +536,7 @@ mod tests {
         fn new(script: &[Fate]) -> Self {
             Self {
                 script: script.to_vec(),
+                down: false,
                 sent: 0,
                 packets: BTreeMap::new(),
             }
@@ -497,6 +568,9 @@ mod tests {
             let message = Message::decode(message.encode().as_ref()).expect("valid");
             let fate = self.script[self.sent % self.script.len()];
             self.sent += 1;
+            if self.down {
+                return;
+            }
             let mut arrive = |ms: u32, copy: u8| {
                 self.packets
                     .insert((now + MS * ms, self.sent, copy), message);
@@ -562,6 +636,11 @@ mod tests {
         }
 
         fn enter(&mut self) {
+            for outbox in std::mem::take(&mut self.leaving) {
+                for message in outbox.last_chance(self.now) {
+                    self.there.send(message, self.now);
+                }
+            }
             let session = self.next_session;
             self.next_session += 1;
             let (outbox, frame) = Outbox::enter(session, Position::Left, self.now, 0);
@@ -584,6 +663,17 @@ mod tests {
                 self.there.send(Message::Frame(frame), self.now);
             }
             self.leaving.push(outbox);
+        }
+
+        fn abandon(&mut self) {
+            let mut outbox = self.outbox.take().expect("entered");
+            self.there.send(outbox.abandon(self.now), self.now);
+            self.leaving.push(outbox);
+        }
+
+        /// The network does not transport anything in either direction.
+        fn set_down(&mut self, down: bool) {
+            (self.there.down, self.back.down) = (down, down);
         }
 
         fn run(&mut self, ms: u32) {
@@ -619,7 +709,7 @@ mod tests {
             for outbox in self.outbox.iter_mut().chain(&mut self.leaving) {
                 if outbox.due().is_some_and(|due| due <= self.now) {
                     match outbox.resend(self.now) {
-                        Ok(frames) => again.extend(frames),
+                        Ok(messages) => again.extend(messages),
                         Err(GaveUp) => self.gave_up = Some(outbox.session),
                     }
                 }
@@ -631,8 +721,8 @@ mod tests {
             if self.elapsed().is_multiple_of(100) {
                 self.there_held();
             }
-            for frame in again {
-                self.there.send(Message::Frame(frame), self.now);
+            for message in again {
+                self.there.send(message, self.now);
             }
             while let Some(message) = self.there.receive(self.now) {
                 self.receive(message);
@@ -668,6 +758,17 @@ mod tests {
                         self.held.retain(|&code| codes.contains(code));
                     }
                     reply
+                }
+                Message::Received {
+                    session,
+                    sequence,
+                    closed: true,
+                } => {
+                    let (reply, ended) = self.inbox.abandoned(session, sequence);
+                    if ended {
+                        self.apply(LEAVE);
+                    }
+                    Some(reply)
                 }
                 message => panic!("{message:?}"),
             };
@@ -756,6 +857,8 @@ mod tests {
             sim.input(event);
             sim.run(pause);
         }
+        // otherwise it is too late for some of it if the network is bad enough
+        sim.run(900);
         sim.leave();
         sim.run(1500);
     }
@@ -829,6 +932,7 @@ mod tests {
         sim.run(900);
         assert_eq!(sim.held, BTreeSet::from([RIGHT_SHIFT]));
         // and released when leaving
+        sim.there.script = GOOD.to_vec();
         sim.leave();
         sim.run(900);
         assert!(sim.held.is_empty());
@@ -897,6 +1001,151 @@ mod tests {
         sim.run(20);
         assert!(sim.outbox.is_some());
         assert_eq!(sim.closed, 0);
+    }
+
+    /// something of everything which must not happen late
+    fn type_and_click(sim: &mut Sim) {
+        for event in [key(A, 1), key(A, 0), button(1), button(0), scroll()] {
+            sim.input(event);
+        }
+    }
+
+    #[test]
+    fn input_before_leaving_takes_effect() {
+        // everything but `Enter` gets lost once
+        let mut script = vec![Arrives(5); 100];
+        script[1..7].fill(Lost);
+        let mut sim = Sim::new(&script, GOOD);
+        sim.enter();
+        sim.run(10);
+        type_and_click(&mut sim);
+        sim.leave();
+        sim.run(120);
+        assert_eq!(
+            sim.events(),
+            [
+                ENTER,
+                input(key(A, 1)),
+                input(key(A, 0)),
+                input(button(1)),
+                input(button(0)),
+                input(scroll()),
+                LEAVE
+            ]
+        );
+        assert!(sim.leaving.is_empty());
+    }
+
+    #[test]
+    fn nothing_takes_effect_long_after_leaving() {
+        // left this long after the last input
+        for pause in [0, 50, 250, 550] {
+            let mut sim = Sim::new(GOOD, GOOD);
+            sim.enter();
+            sim.input(key(RIGHT_SHIFT, 1));
+            sim.run(20);
+            sim.set_down(true);
+            type_and_click(&mut sim);
+            sim.run(pause);
+            sim.leave();
+            sim.run(800 - pause);
+            sim.set_down(false);
+            // before the receiver ends the session on its own
+            sim.run(120);
+            assert_eq!(
+                sim.events(),
+                [ENTER, input(key(RIGHT_SHIFT, 1)), LEAVE],
+                "{pause}"
+            );
+            assert!(sim.held.is_empty() && sim.leaving.is_empty());
+        }
+    }
+
+    #[test]
+    fn abandoned_session_only_releases() {
+        let mut sim = Sim::new(GOOD, GOOD);
+        sim.enter();
+        sim.input(key(RIGHT_SHIFT, 1));
+        sim.run(20);
+        sim.set_down(true);
+        type_and_click(&mut sim);
+        sim.run(650);
+        sim.abandon();
+        sim.run(150);
+        sim.set_down(false);
+        sim.run(120);
+        assert_eq!(sim.events(), [ENTER, input(key(RIGHT_SHIFT, 1)), LEAVE]);
+        assert!(sim.held.is_empty() && sim.leaving.is_empty());
+        sim.run(1500);
+        assert_eq!(sim.events().len(), 3);
+    }
+
+    #[test]
+    fn abandoned_session_drops_what_waits_for_something_lost() {
+        // the first event after `Enter` gets lost, the others arrive
+        let mut script = vec![Arrives(5); 100];
+        script[1] = Lost;
+        let mut sim = Sim::new(&script, GOOD);
+        sim.enter();
+        sim.run(10);
+        type_and_click(&mut sim);
+        sim.run(10);
+        sim.abandon();
+        sim.run(500);
+        assert_eq!(sim.events(), [ENTER, LEAVE]);
+        assert!(sim.leaving.is_empty());
+    }
+
+    #[test]
+    fn abandoned_session_does_not_begin_late() {
+        let mut script = vec![Arrives(5); 100];
+        script[0] = Arrives(200);
+        let mut sim = Sim::new(&script, GOOD);
+        sim.enter();
+        sim.abandon();
+        sim.run(500);
+        assert_eq!(sim.delivered, []);
+        // the next one does
+        sim.enter();
+        sim.run(10);
+        assert_eq!(sim.delivered, [ENTER]);
+    }
+
+    #[test]
+    fn abandoned_session_does_not_affect_the_next_one() {
+        let mut sim = Sim::new(GOOD, GOOD);
+        sim.enter();
+        sim.run(20);
+        sim.abandon();
+        let late: Vec<_> = sim.there.packets.values().copied().collect();
+        sim.enter();
+        sim.input(key(A, 1));
+        sim.run(20);
+        for message in late {
+            sim.receive(message);
+        }
+        assert_eq!(sim.events(), [ENTER, LEAVE, ENTER, input(key(A, 1))]);
+        assert_eq!(sim.held, BTreeSet::from([A]));
+    }
+
+    #[test]
+    fn lost_input_is_repeated_before_entering_again() {
+        // everything after `Enter` until the next one gets lost
+        let mut script = vec![Arrives(5); 100];
+        script[1..4].fill(Lost);
+        let mut sim = Sim::new(&script, GOOD);
+        sim.enter();
+        sim.run(10);
+        sim.input(key(A, 1));
+        sim.input(key(A, 0));
+        sim.leave();
+        sim.run(30);
+        sim.enter();
+        sim.run(10);
+        assert_eq!(
+            sim.events(),
+            [ENTER, input(key(A, 1)), input(key(A, 0)), LEAVE, ENTER]
+        );
     }
 
     #[test]

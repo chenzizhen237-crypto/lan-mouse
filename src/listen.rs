@@ -332,6 +332,24 @@ async fn read_loop(
 }
 
 #[cfg(test)]
+impl LanMouseListener {
+    /// Only replies on `conns`.
+    pub(crate) fn without_network(conns: Vec<(SocketAddr, ArcConn)>) -> Self {
+        let (listen_tx, listen_rx) = channel();
+        let (request_port_change, _) = channel();
+        let (_, port_changed) = channel();
+        Self {
+            listen_rx,
+            listen_tx,
+            listen_task: spawn_local(async {}),
+            conns: Rc::new(AsyncMutex::new(conns)),
+            request_port_change,
+            port_changed,
+        }
+    }
+}
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use crate::{
@@ -340,10 +358,15 @@ pub(crate) mod tests {
         connect::{LanMouseConnection, LanMouseConnectionError, connect},
         crypto,
     };
+    use futures::FutureExt;
     use lan_mouse_ipc::ClientHandle;
     use lan_mouse_proto::ProtoEvent;
     use std::collections::HashSet;
-    use tokio::{net::UdpSocket, task::LocalSet, time::timeout};
+    use tokio::{
+        net::UdpSocket,
+        task::{LocalSet, unconstrained},
+        time::timeout,
+    };
 
     pub(crate) fn certificate() -> Certificate {
         Certificate::generate_self_signed(vec!["ignored".to_owned()]).expect("certificate")
@@ -354,6 +377,17 @@ pub(crate) mod tests {
         let fingerprint = crypto::certificate_fingerprint(cert);
         keys.write().unwrap().insert(fingerprint, "peer".to_owned());
         keys
+    }
+
+    /// everything which has arrived at one end of a pipe
+    pub(crate) fn received(conn: &ArcConn) -> Vec<Message> {
+        let mut buf = [0u8; MAX_MESSAGE_SIZE];
+        let mut messages = vec![];
+        // otherwise tokio may claim that there is nothing, to let others run
+        while let Some(Ok(len)) = unconstrained(conn.recv(&mut buf)).now_or_never() {
+            messages.push(Message::decode(&buf[..len]).expect("valid"));
+        }
+        messages
     }
 
     pub(crate) async fn loopback() -> (ArcListener, SocketAddr) {

@@ -33,12 +33,22 @@
 //!        | ----- Received(4, closed) -----------> |
 //! ```
 //!
+//! If the connect side has to end a session without knowing what arrived of it,
+//! it sends [`Message::Received`] with `closed` itself, which releases
+//! everything:
+//!
+//! ```text
+//!        | <---- Frame 5: key down --- (lost)     |  no reply for too long
+//!        | <---- Received(5, closed) ------------ |  5 is ignored from now on
+//!        | ----- Received(5, closed) -----------> |
+//! ```
+//!
 //! New kinds of events can be added to [`ProtoEvent`] and sent in frames, if
 //! there is another capability for them.
 
 use std::ops::BitAnd;
 
-use super::{EventType, MAX_EVENT_SIZE, ProtoEvent, ProtocolError};
+use super::{EventType, MAX_EVENT_SIZE, ProtoEvent, ProtocolError, finite};
 
 /// Size of the buffer for receiving messages. Versions up to v0.12.0 close the
 /// connection when they receive more than [`MAX_EVENT_SIZE`] bytes.
@@ -153,7 +163,8 @@ pub enum Message {
         session: u32,
         sequence: u32,
         /// The session is over, any further input is ignored. This is also the
-        /// reply to everything belonging to such a session.
+        /// reply to everything belonging to such a session. The sender of the
+        /// input may send this as well, to end the session at once.
         closed: bool,
     },
     /// Exactly these keys and buttons are held after the given event. Sent
@@ -231,7 +242,7 @@ impl Reader<'_> {
     }
 
     fn f64(&mut self) -> Result<f64, ProtocolError> {
-        self.take().map(f64::from_be_bytes)
+        finite(self.take().map(f64::from_be_bytes)?)
     }
 
     fn u32(&mut self) -> Result<u32, ProtocolError> {
@@ -489,6 +500,33 @@ mod tests {
         // something else which was added to `Hello`
         let other = [&[11][..], &COMMIT, &[1, 2, 3, 4]].concat();
         assert_eq!(Message::decode(&other).unwrap(), hello(Capabilities::NONE));
+    }
+
+    #[test]
+    fn values_which_are_not_finite_are_rejected() {
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for (x, y, dx) in [(value, 0., 0.), (0., value, 0.), (0., 0., value)] {
+                let motion = PointerEvent::Motion {
+                    time: 0,
+                    dx,
+                    dy: 0.,
+                };
+                let message = Message::Frame(Frame {
+                    session: 1,
+                    number: 1,
+                    sequence: 1,
+                    sent: 0,
+                    x,
+                    y,
+                    event: Some(ProtoEvent::Input(Event::Pointer(motion))),
+                });
+                let result = Message::decode(message.encode().as_ref());
+                assert!(
+                    matches!(result, Err(ProtocolError::NotFinite)),
+                    "{message:?}"
+                );
+            }
+        }
     }
 
     #[test]

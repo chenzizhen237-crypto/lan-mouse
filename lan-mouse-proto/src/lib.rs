@@ -28,6 +28,9 @@ pub enum ProtocolError {
     /// the message ends too early
     #[error("incomplete message")]
     Truncated,
+    /// NaN or infinity
+    #[error("not a finite number")]
+    NotFinite,
 }
 
 /// Position of a client
@@ -160,8 +163,8 @@ impl TryFrom<[u8; MAX_EVENT_SIZE]> for ProtoEvent {
             EventType::PointerMotion => {
                 Ok(Self::Input(InputEvent::Pointer(PointerEvent::Motion {
                     time: decode_u32(&mut buf)?,
-                    dx: decode_f64(&mut buf)?,
-                    dy: decode_f64(&mut buf)?,
+                    dx: finite(decode_f64(&mut buf)?)?,
+                    dy: finite(decode_f64(&mut buf)?)?,
                 })))
             }
             EventType::PointerButton => {
@@ -174,7 +177,7 @@ impl TryFrom<[u8; MAX_EVENT_SIZE]> for ProtoEvent {
             EventType::PointerAxis => Ok(Self::Input(InputEvent::Pointer(PointerEvent::Axis {
                 time: decode_u32(&mut buf)?,
                 axis: decode_u8(&mut buf)?,
-                value: decode_f64(&mut buf)?,
+                value: finite(decode_f64(&mut buf)?)?,
             }))),
             EventType::PointerAxisValue120 => Ok(Self::Input(InputEvent::Pointer(
                 PointerEvent::AxisDiscrete120 {
@@ -280,6 +283,15 @@ impl From<ProtoEvent> for ([u8; MAX_EVENT_SIZE], usize) {
         }
         (buf, len)
     }
+}
+
+/// Motion is summed up on the receiving side, so a single value which is not a
+/// number would spoil everything after it.
+fn finite(value: f64) -> Result<f64, ProtocolError> {
+    value
+        .is_finite()
+        .then_some(value)
+        .ok_or(ProtocolError::NotFinite)
 }
 
 macro_rules! decode_impl {

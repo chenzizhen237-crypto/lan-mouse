@@ -133,9 +133,14 @@ impl Pressed {
 
     /// Release events for everything held.
     fn into_releases(self) -> impl Iterator<Item = Event> {
+        // which ones is nobody's business, this happens while typing
+        let count = self.keys.len() + self.buttons.len();
+        if count > 0 {
+            log::warn!("releasing {count} keys or buttons which are still held");
+        }
         let keys = self.keys.into_iter().map(|key| {
             if let Ok(key) = input_event::scancode::Linux::try_from(key) {
-                log::warn!("releasing stuck key: {key:?}");
+                log::trace!("releasing stuck key: {key:?}");
             }
             Event::Keyboard(KeyboardEvent::Key {
                 time: 0,
@@ -144,7 +149,7 @@ impl Pressed {
             })
         });
         let buttons = self.buttons.into_iter().map(|button| {
-            log::warn!("releasing stuck button: {button:#x}");
+            log::trace!("releasing stuck button: {button:#x}");
             Event::Pointer(PointerEvent::Button {
                 time: 0,
                 button,
