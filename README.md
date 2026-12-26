@@ -191,6 +191,14 @@ and `wlroots` emulation backend:
 cargo build --no-default-features --features layer_shell_capture,wlroots_emulation
 ```
 For a detailed list of available features, checkout the [Cargo.toml](./Cargo.toml)
+
+A new frontend that does not need GTK is being developed. It is only built on
+request and needs Rust 1.100 or newer. On Windows and Linux it has no tray icon
+yet, and the release shortcut can only be changed in the configuration file.
+```sh
+# MacOS and Windows (add the backends that are needed on Linux)
+cargo build --release --no-default-features --features gpui
+```
 </details>
 
 
@@ -227,6 +235,16 @@ cargo install --locked cargo-bundle
 # all dynamic libraries into the bundle and updates it to find them there.
 # Pass --release for a release build.
 cargo xtask bundle-macos
+# The same with the new frontend, which does not need libadwaita (see
+# conditional compilation).
+cargo xtask bundle-macos --frontend gpui
+```
+
+To work on the new frontend without a running service, open one of its screens
+with made-up data:
+```sh
+# see lan-mouse-gpui/src/demo.rs for the names of all screens
+cargo run -p lan-mouse-gpui --features demo --example demo -- 01
 ```
 </details>
 

@@ -21,7 +21,7 @@ Lan Mouse is an open-source Software KVM sharing mouse/keyboard input across loc
 
 **Pipeline:** `input-capture` → `lan-mouse-proto` (DTLS over UDP) → `input-emulation`
 
-**Control:** frontends (`lan-mouse-gtk`, `lan-mouse-cli`) ↔ `lan-mouse-ipc` ↔ daemon (`src/service.rs`)
+**Control:** frontends (`lan-mouse-gtk`, `lan-mouse-gpui`, `lan-mouse-cli`) ↔ `lan-mouse-ipc` ↔ daemon (`src/service.rs`)
 
 - **input-capture:** Reads OS events into a `Stream<CaptureEvent>`. Backends tried in priority order (libei → layer-shell → X11 → fallback). Tracks `pressed_keys` to avoid stuck modifiers. `position_map` queues events when multiple clients share a screen edge.
 - **input-emulation:** Replays events via the `Emulation` trait (`consume`, `create`, `destroy`, `terminate`). Maintains `pressed_keys` and releases them on disconnect.

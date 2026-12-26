@@ -362,8 +362,10 @@ pub(crate) fn log_name() -> Option<&'static str> {
 
 impl Config {
     pub fn new() -> Result<Self, ConfigError> {
-        let args = Args::parse();
+        Self::with_args(Args::parse())
+    }
 
+    fn with_args(args: Args) -> Result<Self, ConfigError> {
         // --config <file> overrules default location
         let config_path = args
             .config
@@ -520,7 +522,8 @@ impl Config {
             .unwrap_or(Vec::from_iter(DEFAULT_RELEASE_KEYS.iter().cloned()))
     }
 
-    /// set configured clients
+    /// Set the configured clients. An empty list is ignored, as it may only mean
+    /// that the clients are not known, see [`Self::clear_clients`].
     pub fn set_clients(&mut self, clients: Vec<ConfigClient>) {
         if clients.is_empty() {
             return;
@@ -530,6 +533,13 @@ impl Config {
         }
         self.config_toml.as_mut().expect("config").clients =
             Some(clients.into_iter().map(|c| c.into()).collect::<Vec<_>>());
+    }
+
+    /// Forget all clients, because the user removed the last one.
+    pub fn clear_clients(&mut self) {
+        self.config_toml
+            .get_or_insert_with(Default::default)
+            .clients = Some(vec![]);
     }
 
     /// set authorized keys
@@ -549,6 +559,13 @@ impl Config {
             self.config_toml = Some(Default::default());
         }
         self.config_toml.as_mut().expect("config").port = Some(port);
+    }
+
+    /// set the keys that release the capture
+    pub fn set_release_bind(&mut self, release_bind: Vec<scancode::Linux>) {
+        self.config_toml
+            .get_or_insert_with(Default::default)
+            .release_bind = Some(release_bind);
     }
 
     pub fn read_from_disk(&mut self) -> Result<bool, io::Error> {
@@ -610,5 +627,58 @@ impl Config {
         let _ = self.watch();
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frontends_know_the_default_release_bind() {
+        assert_eq!(
+            DEFAULT_RELEASE_KEYS.map(|key| key as u32),
+            lan_mouse_ipc::DEFAULT_RELEASE_BIND
+        );
+    }
+
+    /// with a config file that is removed afterwards
+    fn with_config(name: &str, content: &str, test: impl FnOnce(&dyn Fn() -> Config)) {
+        let dir = env::temp_dir().join(format!("lan-mouse-test-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(CONFIG_FILE_NAME);
+        fs::write(&path, content).unwrap();
+        test(&|| {
+            let args = ["lan-mouse".as_ref(), "--config".as_ref(), path.as_os_str()];
+            Config::with_args(Args::parse_from(args)).unwrap()
+        });
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    const ONE_CLIENT: &str = "[[clients]]\nhostname = \"studio\"\nposition = \"right\"\n";
+
+    #[test]
+    fn removing_the_last_client_is_saved() {
+        with_config("remove-last", ONE_CLIENT, |open| {
+            let mut config = open();
+            assert_eq!(config.clients().len(), 1);
+            config.clear_clients();
+            // the service sets all clients before it saves
+            config.set_clients(vec![]);
+            config.write_back().unwrap();
+            assert!(open().clients().is_empty());
+        });
+    }
+
+    #[test]
+    fn an_empty_list_alone_does_not_remove_clients() {
+        with_config("keep", ONE_CLIENT, |open| {
+            let mut config = open();
+            config.set_clients(vec![]);
+            config.write_back().unwrap();
+            let clients = open().clients();
+            assert_eq!(clients.len(), 1);
+            assert_eq!(clients[0].hostname.as_deref(), Some("studio"));
+        });
     }
 }

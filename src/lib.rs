@@ -16,5 +16,7 @@ pub mod logging;
 mod peer_health;
 mod recovery;
 pub mod service;
+#[cfg(unix)]
+pub mod signals;
 #[cfg(target_os = "macos")]
 pub mod watchdog;

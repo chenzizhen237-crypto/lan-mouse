@@ -60,6 +60,14 @@ pub enum IpcError {
 
 pub const DEFAULT_PORT: u16 = 4242;
 
+/// evdev key codes that release the capture unless configured otherwise
+/// (left ctrl, shift, meta and alt)
+pub const DEFAULT_RELEASE_BIND: [u32; 4] = [29, 42, 125, 56];
+
+/// A release bind needs at least this many keys, so that it is not triggered
+/// by typing.
+pub const MIN_RELEASE_BIND_KEYS: usize = 2;
+
 #[derive(Debug, Default, Eq, Hash, PartialEq, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Position {
@@ -228,6 +236,12 @@ pub enum FrontendEvent {
     IncomingDisconnected(SocketAddr),
     /// failed connection attempt (approval for fingerprint required)
     ConnectionAttempt { fingerprint: String },
+    /// The client that receives the input of this device, `None` while it is
+    /// used locally. Only sent after [`FrontendRequest::WatchControl`].
+    ActiveClient(Option<ClientHandle>),
+    /// The evdev codes of the keys that release the capture.
+    /// Only sent after [`FrontendRequest::WatchControl`].
+    ReleaseBind(Vec<u32>),
 }
 
 #[derive(Debug, Eq, PartialEq, Clone, Serialize, Deserialize)]
@@ -274,6 +288,15 @@ pub enum FrontendRequest {
     /// does not block forever. `None` also clears a previously sent identifier,
     /// e.g. once the window was closed and its handle became invalid.
     WindowIdentifier(Option<WindowIdentifier>),
+    /// Announces that the frontend understands [`FrontendEvent::ActiveClient`]
+    /// and [`FrontendEvent::ReleaseBind`]. Without it they are never sent, as
+    /// older frontends exit when they receive an unknown event.
+    WatchControl,
+    /// give the input back to this device
+    ReleaseCapture,
+    /// change the keys that release the capture (evdev codes, at least
+    /// [`MIN_RELEASE_BIND_KEYS`]) and save them
+    SetReleaseBind(Vec<u32>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

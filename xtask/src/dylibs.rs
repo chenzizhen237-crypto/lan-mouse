@@ -73,6 +73,25 @@ pub fn bundle(exec_path: &Path, prefix: Option<&Path>) -> Result<()> {
     let resources = bundle_path.join("Contents/Resources");
     copy_runtime_data(Path::new(&bundler.prefix), &resources.join("share"))?;
 
+    // Ensure the main executable has our Frameworks path in its RPATH.
+    const FRAMEWORKS_RPATH: &str = "@executable_path/../Frameworks";
+    if !macho_info(&exec_path)?.rpaths.contains(FRAMEWORKS_RPATH) {
+        println!("Adding RPATH to {}", exec_path.display());
+        install_name_tool(&["-add_rpath", FRAMEWORKS_RPATH], &exec_path)?;
+    }
+
+    finish(&exec_path)
+}
+
+/// Completes and signs the bundle, which has to contain all libraries that are
+/// not part of macOS.
+pub fn finish(exec_path: &Path) -> Result<()> {
+    let exec_path = fs::canonicalize(exec_path)
+        .with_context(|| format!("executable {} not found", exec_path.display()))?;
+    let bundle_path = bundle_root(&exec_path)?;
+    let frameworks = bundle_path.join("Contents/Frameworks");
+    let resources = bundle_path.join("Contents/Resources");
+
     // cargo-bundle preserves the source path under Contents/Resources (so
     // `target/menubar-template.png` lands at `Resources/target/...`). Flatten
     // it so NSBundle pathForResource: finds the file at the Resources root.
@@ -82,15 +101,10 @@ pub fn bundle(exec_path: &Path, prefix: Option<&Path>) -> Result<()> {
         let _ = fs::remove_dir(resources.join("target"));
     }
 
-    // Ensure the main executable has our Frameworks path in its RPATH.
-    const FRAMEWORKS_RPATH: &str = "@executable_path/../Frameworks";
-    if !macho_info(&exec_path)?.rpaths.contains(FRAMEWORKS_RPATH) {
-        println!("Adding RPATH to {}", exec_path.display());
-        install_name_tool(&["-add_rpath", FRAMEWORKS_RPATH], &exec_path)?;
-    }
-
     let mut nested_code = Vec::new();
-    collect_files(&frameworks, &mut nested_code)?;
+    if frameworks.is_dir() {
+        collect_files(&frameworks, &mut nested_code)?;
+    }
     check_references(&exec_path, &nested_code, &frameworks)?;
     // The signature covers Info.plist, so this has to come before signing.
     set_minimum_system_version(&exec_path, &nested_code, &bundle_path.join("Contents"))?;

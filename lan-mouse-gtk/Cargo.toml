@@ -23,6 +23,9 @@ thiserror = "2.0.0"
 [target.'cfg(all(unix, not(target_os="macos")))'.dependencies]
 gdk4_wayland = { package = "gdk4-wayland", version="0.9.6", optional=true }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+lan-mouse-macos = { path = "../lan-mouse-macos", version = "0.4.0" }
+
 [build-dependencies]
 glib-build-tools = { version = "0.20.0" }
 
