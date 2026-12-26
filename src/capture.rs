@@ -22,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     connect::LanMouseConnection,
     edges::{Action, Edges},
+    latency::{self, Stage},
     peer_health::HEARTBEAT_INTERVAL,
     recovery::{Exit, Recovery},
 };
@@ -331,6 +332,7 @@ impl CaptureTask {
         capture: &mut InputCapture,
     ) -> Result<(), InputCaptureError> {
         capture.set_release_bind(&self.release_bind.borrow());
+        capture.measure(latency::enabled());
         // Renewing the capture lease from this very loop proves that it still
         // consumes and sends events.
         let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
@@ -506,6 +508,9 @@ impl CaptureTask {
             const DUR: Duration = Duration::from_millis(500);
             debounce!(PREV_LOG, DUR, log::warn!("releasing capture: {e}"));
             return self.release_failed(capture, handle).await;
+        }
+        if matches!(event, ProtoEvent::Input(_)) {
+            latency::record(Stage::CaptureToSend, capture.captured_at());
         }
 
         // activated a new client, now that it was told

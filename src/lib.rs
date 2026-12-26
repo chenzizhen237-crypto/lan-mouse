@@ -3,6 +3,8 @@ pub mod capture_test;
 pub mod client;
 #[cfg(windows)]
 mod close_request;
+#[cfg(test)]
+mod compatibility;
 pub mod config;
 mod connect;
 mod crypto;
@@ -10,6 +12,7 @@ mod dns;
 mod edges;
 mod emulation;
 pub mod emulation_test;
+mod latency;
 mod listen;
 #[cfg(windows)]
 pub mod logging;

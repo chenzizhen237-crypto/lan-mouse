@@ -1,12 +1,12 @@
 use futures::{Stream, StreamExt};
-use lan_mouse_proto::{MAX_EVENT_SIZE, ProtoEvent};
+use lan_mouse_proto::{MAX_MESSAGE_SIZE, Message};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use rustls::pki_types::CertificateDer;
 use std::{
     net::SocketAddr,
     rc::Rc,
     sync::{Arc, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use thiserror::Error;
 use tokio::{
@@ -25,7 +25,7 @@ use webrtc_util::{
 
 use crate::{
     connect::{AuthorizedKeys, verify_peer},
-    crypto,
+    crypto, latency,
 };
 
 /// a peer which did not finish its handshake after this time is gone
@@ -46,8 +46,10 @@ type ArcConn = Arc<dyn Conn + Send + Sync>;
 
 pub(crate) enum ListenEvent {
     Msg {
-        event: ProtoEvent,
+        message: Message,
         addr: SocketAddr,
+        /// only for statistics
+        received: Option<Instant>,
     },
     Accept {
         addr: SocketAddr,
@@ -83,7 +85,7 @@ pub(crate) fn server_config(cert: Certificate, verify_peer: VerifyPeerCertificat
     }
 }
 
-type ArcListener = Arc<dyn Listener + Send + Sync>;
+pub(crate) type ArcListener = Arc<dyn Listener + Send + Sync>;
 
 /// Listen for peers starting a handshake. The handshake itself is up to the
 /// caller: `webrtc_dtls::listener` does one after the other, so that a single
@@ -160,7 +162,7 @@ impl LanMouseListener {
         Ok(Self::with_listener(listener, cert, authorized_keys))
     }
 
-    fn with_listener(
+    pub(crate) fn with_listener(
         mut listener: ArcListener,
         cert: Certificate,
         authorized_keys: AuthorizedKeys,
@@ -253,13 +255,14 @@ impl LanMouseListener {
         self.listen_tx.close();
     }
 
-    pub(crate) async fn reply(&self, addr: SocketAddr, event: ProtoEvent) {
-        log::trace!("reply {event} >=>=>=>=>=> {addr}");
-        let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = event.into();
+    pub(crate) async fn reply(&self, addr: SocketAddr, message: impl Into<Message>) {
+        let message = message.into();
+        log::trace!("reply {message:?} >=>=>=>=>=> {addr}");
+        let encoded = message.encode();
         let conns = self.conns.lock().await;
         for (a, conn) in conns.iter() {
             if *a == addr {
-                let _ = conn.send(&buf[..len]).await;
+                let _ = conn.send(encoded.as_ref()).await;
             }
         }
     }
@@ -305,12 +308,17 @@ async fn read_loop(
     conn: ArcConn,
     dtls_tx: Sender<ListenEvent>,
 ) -> Result<(), Error> {
-    let mut b = [0u8; MAX_EVENT_SIZE];
+    let mut b = [0u8; MAX_MESSAGE_SIZE];
 
-    while conn.recv(&mut b).await.is_ok() {
-        match b.try_into() {
-            Ok(event) => dtls_tx
-                .send(ListenEvent::Msg { event, addr })
+    while let Ok(len) = conn.recv(&mut b).await {
+        let received = latency::start();
+        match Message::decode(&b[..len]) {
+            Ok(message) => dtls_tx
+                .send(ListenEvent::Msg {
+                    message,
+                    addr,
+                    received,
+                })
                 .expect("channel closed"),
             Err(e) => {
                 // Skip the malformed/unknown datagram and keep
@@ -337,7 +345,7 @@ async fn read_loop(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::{
         client::ClientManager,
@@ -345,26 +353,40 @@ mod tests {
         connect::{LanMouseConnection, LanMouseConnectionError, connect},
     };
     use lan_mouse_ipc::ClientHandle;
-    use std::{collections::HashSet, time::Instant};
+    use lan_mouse_proto::ProtoEvent;
+    use std::collections::HashSet;
     use tokio::{net::UdpSocket, task::LocalSet, time::timeout};
 
-    fn certificate() -> Certificate {
+    pub(crate) fn certificate() -> Certificate {
         Certificate::generate_self_signed(vec!["ignored".to_owned()]).expect("certificate")
     }
 
-    fn authorize(cert: &Certificate) -> AuthorizedKeys {
+    pub(crate) fn authorize(cert: &Certificate) -> AuthorizedKeys {
         let keys = AuthorizedKeys::default();
         let fingerprint = crypto::certificate_fingerprint(cert);
         keys.write().unwrap().insert(fingerprint, "peer".to_owned());
         keys
     }
 
-    async fn loopback() -> (ArcListener, SocketAddr) {
+    pub(crate) async fn loopback() -> (ArcListener, SocketAddr) {
         let listener = listen(SocketAddr::from(([127, 0, 0, 1], 0)))
             .await
             .expect("listen");
         let addr = listener.addr().await.expect("addr");
         (listener, addr)
+    }
+
+    /// The next connection. Nothing reads from it.
+    pub(crate) async fn accept(
+        listener: &ArcListener,
+        cert: Certificate,
+        authorized_keys: AuthorizedKeys,
+    ) -> ArcConn {
+        let (conn, addr) = listener.accept().await.expect("accept");
+        match handshake(conn, addr, cert, authorized_keys).await {
+            Handshake::Done { conn, .. } => conn,
+            _ => panic!("handshake failed"),
+        }
     }
 
     /// This is what a peer finds when it continues after it was frozen: the
@@ -424,8 +446,9 @@ mod tests {
                 spawn_local(async move {
                     while let Some(event) = listener.next().await {
                         if let ListenEvent::Msg {
-                            event: ProtoEvent::Ping,
+                            message: Message::Event(ProtoEvent::Ping),
                             addr,
+                            ..
                         } = event
                         {
                             listener.reply(addr, ProtoEvent::Pong(true)).await;

@@ -7,6 +7,10 @@ use std::{
 };
 use thiserror::Error;
 
+pub use message::{Capabilities, Encoded, MAX_MESSAGE_SIZE, Message};
+
+mod message;
+
 /// defines the maximum size an encoded event can take up
 /// this is currently the pointer motion event
 /// type: u8, time: u32, dx: f64, dy: f64
@@ -21,6 +25,9 @@ pub enum ProtocolError {
     /// position type does not exist
     #[error("invalid event id: `{0}`")]
     InvalidPosition(#[from] TryFromPrimitiveError<Position>),
+    /// the message ends too early
+    #[error("incomplete message")]
+    Truncated,
 }
 
 /// Position of a client
@@ -73,6 +80,8 @@ pub enum ProtoEvent {
     /// The connect side must never send this unprompted: the listen
     /// side of v0.11.0 drops the connection on unknown event types,
     /// while its connect side skips them.
+    ///
+    /// Use [`Message::Hello`] to announce [`Capabilities`] with it.
     Hello { commit: [u8; 8] },
 }
 

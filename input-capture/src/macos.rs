@@ -2,7 +2,7 @@ use super::{
     Capture, CaptureError, CaptureEvent, Position,
     error::MacosCaptureCreationError,
     gate::{
-        Cursor, Failure, Gate, Held, POSITIONS, Producer, QUEUE_CAPACITY, Queued,
+        Consumer, Cursor, Failure, Gate, Held, POSITIONS, Producer, QUEUE_CAPACITY,
         WATCHDOG_INTERVAL_MS,
     },
     tap_health::{Health, Probe, Verdict},
@@ -44,7 +44,7 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::mpsc::{self, Receiver};
+use tokio::sync::mpsc;
 
 /// how often the event tap thread checks on the tap
 const HEALTH_INTERVAL: Duration = Duration::from_millis(100);
@@ -694,7 +694,7 @@ extern "C" fn display_reconfiguration_callback(_display: u32, flags: u32, user_i
 
 pub struct MacOSInputCapture {
     gate: Arc<Gate>,
-    event_rx: Receiver<Queued>,
+    consumer: Consumer,
     shutdown: Arc<AtomicBool>,
     threads: Vec<JoinHandle<()>>,
 }
@@ -721,7 +721,7 @@ impl MacOSInputCapture {
         log::info!("Enabling CGEvent tap");
         let mut capture = Self {
             gate: gate.clone(),
-            event_rx,
+            consumer: Consumer::new(event_rx),
             shutdown: shutdown.clone(),
             threads: vec![],
         };
@@ -829,6 +829,14 @@ impl Capture for MacOSInputCapture {
     fn set_release_bind(&mut self, keys: &[scancode::Linux]) {
         self.gate.set_release_bind(keys.iter().map(|&k| k as u32));
     }
+
+    fn measure(&mut self, measure: bool) {
+        self.gate.measure(measure);
+    }
+
+    fn captured_at(&self) -> Option<Instant> {
+        self.consumer.captured_at
+    }
 }
 
 impl Stream for MacOSInputCapture {
@@ -836,7 +844,7 @@ impl Stream for MacOSInputCapture {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = &mut *self;
-        let item = ready!(this.gate.poll(cx, &mut this.event_rx));
+        let item = ready!(this.gate.poll(cx, &mut this.consumer));
         Poll::Ready(item.map(|r| {
             r.map_err(|failure| match failure {
                 Failure::TapDisabled => CaptureError::EventTapDisabled,

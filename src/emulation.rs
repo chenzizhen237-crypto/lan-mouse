@@ -1,10 +1,11 @@
 use crate::config::local_commit;
+use crate::latency::{self, Arrivals, Stage};
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
 use crate::peer_health::{PeerSilence, SilenceAction};
 use futures::StreamExt;
 use input_emulation::{EmulationHandle, InputEmulation, InputEmulationError, WindowIdentifier};
 use input_event::Event;
-use lan_mouse_proto::{Position, ProtoEvent};
+use lan_mouse_proto::{Capabilities, Message, Position, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::{
@@ -25,6 +26,9 @@ use tokio_util::sync::CancellationToken;
 const SILENCE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
 /// Emulation taking longer than this for a single event counts as hung.
 const EMULATION_TIMEOUT: Duration = Duration::from_millis(300);
+/// How often to send `Hello` again to a peer which has not replied to it. v0.11.0
+/// never does.
+const HELLO_RETRIES: u8 = 5;
 
 /// emulation handling events received from a listener
 pub(crate) struct Emulation {
@@ -97,6 +101,7 @@ impl Emulation {
             emulation_proxy,
             request_rx,
             event_tx,
+            peers: HashMap::new(),
         };
         let task = spawn_local(emulation_task.run());
         Self {
@@ -140,56 +145,54 @@ impl Emulation {
     }
 }
 
+/// a peer connected to us
+struct Peer {
+    silence: PeerSilence,
+    arrivals: Arrivals,
+    hello_retries: u8,
+}
+
+impl Peer {
+    fn new(now: Instant) -> Self {
+        Self {
+            silence: PeerSilence::new(now),
+            arrivals: Default::default(),
+            hello_retries: HELLO_RETRIES,
+        }
+    }
+}
+
+fn hello() -> Message {
+    Message::Hello {
+        commit: local_commit(),
+        capabilities: Capabilities::ALL,
+    }
+}
+
 struct ListenTask {
     listener: LanMouseListener,
     emulation_proxy: EmulationProxy,
     request_rx: Receiver<EmulationRequest>,
     event_tx: Sender<EmulationEvent>,
+    peers: HashMap<SocketAddr, Peer>,
 }
 
 impl ListenTask {
     async fn run(mut self) {
         let mut interval = tokio::time::interval(SILENCE_CHECK_INTERVAL);
         interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-        let mut peers: HashMap<SocketAddr, PeerSilence> = HashMap::new();
         let mut rejected_connections = HashMap::new();
         loop {
             select! {
                 e = self.listener.next() => {match e {
-                    Some(ListenEvent::Msg { event, addr }) => {
-                        log::trace!("{event} <-<-<-<-<- {addr}");
-                        let now = Instant::now();
-                        peers.entry(addr).or_insert_with(|| PeerSilence::new(now)).heard(now);
-                        match event {
-                            ProtoEvent::Enter(pos) => {
-                                if let Some(fingerprint) = self.listener.get_certificate_fingerprint(addr).await {
-                                    log::info!("releasing capture: {addr} entered this device");
-                                    self.event_tx.send(EmulationEvent::ReleaseNotify).expect("channel closed");
-                                    self.listener.reply(addr, ProtoEvent::Ack(0)).await;
-                                    self.event_tx.send(EmulationEvent::Entered{addr, pos: to_ipc_pos(pos), fingerprint}).expect("channel closed");
-                                }
-                            }
-                            ProtoEvent::Leave(_) => {
-                                self.emulation_proxy.remove(addr);
-                                self.listener.reply(addr, ProtoEvent::Ack(0)).await;
-                            }
-                            ProtoEvent::Input(event) => self.emulation_proxy.consume(event, addr),
-                            ProtoEvent::Ping => self.listener.reply(addr, ProtoEvent::Pong(self.emulation_proxy.responsive())).await,
-                            // Peer's version handshake reply (or proactive Hello
-                            // from an older main build). We already sent our own
-                            // Hello on Accept, so record the peer's commit without
-                            // echoing again.
-                            ProtoEvent::Hello { commit } => {
-                                self.event_tx.send(EmulationEvent::PeerHello { addr, commit }).expect("channel closed");
-                            }
-                            _ => {}
-                        }
+                    Some(ListenEvent::Msg { message, addr, received }) => {
+                        self.handle_message(message, addr, received).await;
                     }
                     Some(ListenEvent::Accept { addr, fingerprint }) => {
                         // Initiate the version handshake from the listen side: v0.11.0
                         // connect-side receive_loop silently skips unknown EventType::Hello,
                         // whereas v0.11.0 listeners would drop the connection (#559).
-                        self.listener.reply(addr, ProtoEvent::Hello { commit: local_commit() }).await;
+                        self.listener.reply(addr, hello()).await;
                         self.event_tx.send(EmulationEvent::Connected { addr, fingerprint }).expect("channel closed");
                     }
                     Some(ListenEvent::Rejected { fingerprint }) => {
@@ -216,8 +219,9 @@ impl ListenTask {
                     EmulationRequest::Terminate => break,
                 },
                 _ = interval.tick() => {
+                    latency::report();
                     let now = Instant::now();
-                    peers.retain(|&addr, peer| match peer.check(now) {
+                    self.peers.retain(|&addr, peer| match peer.silence.check(now) {
                         None => true,
                         Some(SilenceAction::ReleaseKeys) => {
                             log::warn!("releasing keys: {addr} not responding!");
@@ -238,6 +242,68 @@ impl ListenTask {
         self.listener.terminate().await;
         self.emulation_proxy.terminate().await;
     }
+
+    async fn handle_message(
+        &mut self,
+        message: Message,
+        addr: SocketAddr,
+        received: Option<Instant>,
+    ) {
+        log::trace!("{message:?} <-<-<-<-<- {addr}");
+        let now = Instant::now();
+        let peer = self.peers.entry(addr).or_insert_with(|| Peer::new(now));
+        peer.silence.heard(now);
+        let event = match message {
+            Message::Event(event) => event,
+            Message::Timed { sent, event } => {
+                peer.arrivals.record(sent, received);
+                event
+            }
+            // Peer's version handshake reply (or proactive Hello from an older
+            // main build). We already sent our own Hello on Accept, so record
+            // the peer's commit without echoing again.
+            Message::Hello { commit, .. } => {
+                peer.hello_retries = 0;
+                let event = EmulationEvent::PeerHello { addr, commit };
+                return self.event_tx.send(event).expect("channel closed");
+            }
+        };
+        match event {
+            ProtoEvent::Enter(pos) => {
+                let fingerprint = self.listener.get_certificate_fingerprint(addr).await;
+                if let Some(fingerprint) = fingerprint {
+                    log::info!("releasing capture: {addr} entered this device");
+                    self.event_tx
+                        .send(EmulationEvent::ReleaseNotify)
+                        .expect("channel closed");
+                    self.listener.reply(addr, ProtoEvent::Ack(0)).await;
+                    self.event_tx
+                        .send(EmulationEvent::Entered {
+                            addr,
+                            pos: to_ipc_pos(pos),
+                            fingerprint,
+                        })
+                        .expect("channel closed");
+                }
+            }
+            ProtoEvent::Leave(_) => {
+                self.emulation_proxy.remove(addr);
+                self.listener.reply(addr, ProtoEvent::Ack(0)).await;
+            }
+            ProtoEvent::Input(event) => self.emulation_proxy.consume(event, addr, received),
+            ProtoEvent::Ping => {
+                if peer.hello_retries > 0 {
+                    peer.hello_retries -= 1;
+                    self.listener.reply(addr, hello()).await;
+                }
+                let responsive = self.emulation_proxy.responsive();
+                self.listener
+                    .reply(addr, ProtoEvent::Pong(responsive))
+                    .await;
+            }
+            _ => {}
+        }
+    }
 }
 
 /// proxy handling the actual input emulation,
@@ -253,7 +319,8 @@ pub(crate) struct EmulationProxy {
 }
 
 enum ProxyRequest {
-    Input(Event, SocketAddr),
+    /// and when it was received, if there are statistics
+    Input(Event, SocketAddr, Option<Instant>),
     Remove(SocketAddr),
     Terminate,
     Reenable,
@@ -312,11 +379,11 @@ impl EmulationProxy {
         event
     }
 
-    fn consume(&self, event: Event, addr: SocketAddr) {
+    fn consume(&self, event: Event, addr: SocketAddr, received: Option<Instant>) {
         // ignore events if emulation is currently disabled
         if self.emulation_active.get() {
             self.request_tx
-                .send(ProxyRequest::Input(event, addr))
+                .send(ProxyRequest::Input(event, addr, received))
                 .expect("channel closed");
         }
     }
@@ -429,7 +496,7 @@ impl EmulationTask {
         loop {
             tokio::select! {
                 e = self.request_rx.recv() => match e.expect("channel closed") {
-                    ProxyRequest::Input(event, addr) => {
+                    ProxyRequest::Input(event, addr, received) => {
                         let handle = match self.handles.get(&addr) {
                             Some(&handle) => handle,
                             None => {
@@ -440,9 +507,12 @@ impl EmulationTask {
                                 handle
                             }
                         };
-                        self.busy_since.set(Some(Instant::now()));
+                        latency::record(Stage::ReceiveToEmulate, received);
+                        let start = Instant::now();
+                        self.busy_since.set(Some(start));
                         let result = emulation.consume(event, handle).await;
                         self.busy_since.set(None);
+                        latency::record(Stage::Emulate, received.map(|_| start));
                         result?;
                     },
                     ProxyRequest::Remove(addr) => {
@@ -471,7 +541,7 @@ async fn wait_for_termination(rx: &mut Receiver<ProxyRequest>) {
     loop {
         match rx.recv().await.expect("channel closed") {
             ProxyRequest::Terminate => return,
-            ProxyRequest::Input(_, _) => continue,
+            ProxyRequest::Input(..) => continue,
             ProxyRequest::Remove(_) => continue,
             ProxyRequest::Reenable => continue,
         }

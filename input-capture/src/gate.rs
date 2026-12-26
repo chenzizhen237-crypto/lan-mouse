@@ -20,6 +20,7 @@
 use std::{
     sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering::SeqCst},
     task::{Context, Poll},
+    time::Instant,
 };
 
 use futures::task::AtomicWaker;
@@ -58,6 +59,8 @@ pub(crate) struct Queued {
     generation: u64,
     pos: Position,
     event: CaptureEvent,
+    /// only if somebody wants to know, see [`Gate::measure`]
+    captured_at: Option<Instant>,
 }
 
 pub(crate) const POSITIONS: [Position; 4] = [
@@ -115,6 +118,8 @@ pub(crate) struct Gate {
     /// closed positions crossed since the consumer last asked
     crossed: AtomicU8,
     release_bind: [AtomicU64; KEY_WORDS],
+    /// whether to remember when events were captured
+    measure: AtomicBool,
     waker: AtomicWaker,
 }
 
@@ -134,6 +139,7 @@ impl Gate {
             open: Default::default(),
             crossed: Default::default(),
             release_bind: Default::default(),
+            measure: Default::default(),
             waker: Default::default(),
         }
     }
@@ -290,11 +296,16 @@ impl Gate {
         }
     }
 
+    /// Remember when events are captured from now on.
+    pub(crate) fn measure(&self, measure: bool) {
+        self.measure.store(measure, SeqCst);
+    }
+
     /// next item for the consumer
     pub(crate) fn poll(
         &self,
         cx: &mut Context<'_>,
-        rx: &mut Receiver<Queued>,
+        consumer: &mut Consumer,
     ) -> Poll<Option<Result<(Position, CaptureEvent), Failure>>> {
         // register first, so that nothing happening below is missed
         self.waker.register(cx.waker());
@@ -316,15 +327,32 @@ impl Gate {
             return Poll::Ready(Some(Ok((pos, CaptureEvent::Crossed))));
         }
         loop {
-            match rx.poll_recv(cx) {
+            match consumer.rx.poll_recv(cx) {
                 Poll::Ready(Some(q)) if q.generation <= self.stale.load(SeqCst) => continue,
                 Poll::Ready(Some(q)) => {
                     self.delivered.fetch_max(q.generation, SeqCst);
+                    consumer.captured_at = q.captured_at;
                     return Poll::Ready(Some(Ok((q.pos, q.event))));
                 }
                 Poll::Ready(None) => return Poll::Ready(None),
                 Poll::Pending => return Poll::Pending,
             }
+        }
+    }
+}
+
+/// receiving half of the event queue
+pub(crate) struct Consumer {
+    rx: Receiver<Queued>,
+    /// when the last event was captured, see [`Gate::measure`]
+    pub(crate) captured_at: Option<Instant>,
+}
+
+impl Consumer {
+    pub(crate) fn new(rx: Receiver<Queued>) -> Self {
+        Self {
+            rx,
+            captured_at: None,
         }
     }
 }
@@ -352,10 +380,12 @@ impl Producer {
         mut event: CaptureEvent,
     ) {
         let pending = self.motion.take().filter(|m| m.0 == generation);
+        let captured_at = gate.measure.load(SeqCst).then(Instant::now);
         let queue = |event| Queued {
             generation,
             pos,
             event,
+            captured_at,
         };
 
         if let CaptureEvent::Input(Event::Pointer(PointerEvent::Motion { dx, dy, .. })) = &mut event
@@ -519,7 +549,7 @@ mod tests {
         gate: Gate,
         cursor: FakeCursor,
         producer: Producer,
-        rx: Receiver<Queued>,
+        consumer: Consumer,
         woken: Arc<Woken>,
     }
 
@@ -533,7 +563,7 @@ mod tests {
                 gate,
                 cursor,
                 producer: Producer::new(tx),
-                rx,
+                consumer: Consumer::new(rx),
                 woken: Default::default(),
             }
         }
@@ -541,7 +571,7 @@ mod tests {
         fn poll(&mut self) -> Item {
             let waker = Waker::from(self.woken.clone());
             self.gate
-                .poll(&mut Context::from_waker(&waker), &mut self.rx)
+                .poll(&mut Context::from_waker(&waker), &mut self.consumer)
         }
 
         fn grab(&mut self, now: u64) -> u64 {
@@ -660,6 +690,19 @@ mod tests {
         assert_eq!(f.poll(), ready(CaptureEvent::Begin));
         f.send(generation, motion(1.0, 1.0));
         assert_eq!(f.poll(), ready(motion(5.0, 7.0)));
+    }
+
+    #[test]
+    fn capture_times_are_only_taken_on_request() {
+        let mut f = Fixture::new(8);
+        f.gate.renew(0);
+        let generation = f.grab(1);
+        assert_eq!(f.poll(), ready(CaptureEvent::Begin));
+        assert_eq!(f.consumer.captured_at, None);
+        f.gate.measure(true);
+        f.send(generation, key(30, 1));
+        assert_eq!(f.poll(), ready(key(30, 1)));
+        assert!(f.consumer.captured_at.is_some());
     }
 
     #[test]

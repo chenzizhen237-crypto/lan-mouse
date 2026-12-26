@@ -2,8 +2,9 @@ use crate::client::ClientManager;
 use crate::config::local_commit;
 use crate::crypto;
 use crate::edges::Link;
+use crate::latency;
 use lan_mouse_ipc::{ClientHandle, DEFAULT_PORT};
-use lan_mouse_proto::{MAX_EVENT_SIZE, ProtoEvent};
+use lan_mouse_proto::{Capabilities, MAX_MESSAGE_SIZE, Message, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use rustls::pki_types::CertificateDer;
 use std::{
@@ -106,7 +107,7 @@ impl PromptThrottle {
 }
 
 pub(crate) struct Connected {
-    conn: ArcConn,
+    pub(crate) conn: ArcConn,
     addr: SocketAddr,
     fingerprint: String,
 }
@@ -175,6 +176,8 @@ struct Peer {
     fingerprint: String,
     since: Instant,
     last_heard: Option<Instant>,
+    /// what both of us support
+    capabilities: Capabilities,
 }
 
 struct Shared {
@@ -297,20 +300,23 @@ impl Shared {
             fingerprint,
             since: Instant::now(),
             last_heard: None,
+            // until it says so on this connection
+            capabilities: Capabilities::NONE,
         };
         self.peers.borrow_mut().insert(handle, peer);
 
         // Do not initiate Hello from the connect side: v0.11.0 listeners break
         // their read loop on unknown EventType::Hello, tearing down the
         // connection (#559). Instead, modern listeners send Hello on Accept and
-        // `receive_loop` replies with our commit hash once it receives one.
+        // `receive_loop` replies with our commit hash and capabilities once it
+        // receives one.
 
         spawn_local(self.clone().ping_loop(handle, conn.clone()));
         spawn_local(self.clone().receive_loop(handle, addr, conn));
     }
 
     async fn ping_loop(self: Rc<Self>, handle: ClientHandle, conn: ArcConn) {
-        let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = ProtoEvent::Ping.into();
+        let ping = Message::from(ProtoEvent::Ping).encode();
         while self.is_current(handle, &conn) {
             let last_sign = {
                 let peers = self.peers.borrow();
@@ -320,7 +326,7 @@ impl Shared {
                 log::warn!("client {handle} did not respond, closing connection");
                 return self.disconnect(handle, &conn);
             }
-            if let Err(e) = conn.send(&buf[..len]).await {
+            if let Err(e) = conn.send(ping.as_ref()).await {
                 log::warn!("client {handle}: send error `{e}`, closing connection");
                 return self.disconnect(handle, &conn);
             }
@@ -330,9 +336,8 @@ impl Shared {
     }
 
     async fn receive_loop(self: Rc<Self>, handle: ClientHandle, addr: SocketAddr, conn: ArcConn) {
-        let mut buf = [0u8; MAX_EVENT_SIZE];
-        let mut sent_hello = false;
-        while conn.recv(&mut buf).await.is_ok() {
+        let mut buf = [0u8; MAX_MESSAGE_SIZE];
+        while let Ok(len) = conn.recv(&mut buf).await {
             // replaced by a newer connection or closed
             if !self.is_current(handle, &conn) {
                 return;
@@ -340,26 +345,28 @@ impl Shared {
             if let Some(peer) = self.peers.borrow_mut().get_mut(&handle) {
                 peer.last_heard = Some(Instant::now());
             }
-            match buf.try_into() {
-                Ok(event) => {
-                    log::trace!("{addr} <==<==<== {event}");
-                    match event {
-                        ProtoEvent::Pong(b) => self.client_manager.set_alive(handle, b),
-                        ProtoEvent::Hello { commit } => {
-                            self.client_manager.set_peer_commit(handle, Some(commit));
-                            if !sent_hello {
-                                sent_hello = true;
-                                let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = ProtoEvent::Hello {
-                                    commit: local_commit(),
-                                }
-                                .into();
-                                if let Err(e) = conn.send(&buf[..len]).await {
-                                    log::debug!("hello reply to {addr} failed: {e}");
-                                }
-                            }
-                        }
-                        event => self.recv_tx.send((handle, event)).expect("channel closed"),
+            match Message::decode(&buf[..len]) {
+                Ok(Message::Event(ProtoEvent::Pong(b))) => self.client_manager.set_alive(handle, b),
+                Ok(Message::Hello {
+                    commit,
+                    capabilities,
+                }) => {
+                    self.client_manager.set_peer_commit(handle, Some(commit));
+                    if let Some(peer) = self.peers.borrow_mut().get_mut(&handle) {
+                        peer.capabilities = capabilities & Capabilities::ALL;
                     }
+                    // Every time: a peer which repeats it has missed our reply.
+                    let reply = Message::Hello {
+                        commit: local_commit(),
+                        capabilities: Capabilities::ALL,
+                    };
+                    if let Err(e) = conn.send(reply.encode().as_ref()).await {
+                        log::debug!("hello reply to {addr} failed: {e}");
+                    }
+                }
+                Ok(Message::Event(event) | Message::Timed { event, .. }) => {
+                    log::trace!("{addr} <==<==<== {event}");
+                    self.recv_tx.send((handle, event)).expect("channel closed")
                 }
                 // Skip undecodable datagrams without dropping the
                 // connection. Each DTLS recv is one framed message, so
@@ -490,12 +497,21 @@ impl LanMouseConnection {
         }
     }
 
+    /// What may be sent to the peer of a client.
+    pub(crate) fn capabilities(&self, handle: ClientHandle) -> Capabilities {
+        let peers = self.shared.peers.borrow();
+        peers
+            .get(&handle)
+            .map_or(Capabilities::NONE, |peer| peer.capabilities)
+    }
+
     pub(crate) async fn send(
         &self,
         event: ProtoEvent,
         handle: ClientHandle,
     ) -> Result<(), LanMouseConnectionError> {
         let shared = &self.shared;
+        let capabilities = self.capabilities(handle);
         let (conn, fingerprint) = {
             let peers = shared.peers.borrow();
             let peer = peers
@@ -512,8 +528,14 @@ impl LanMouseConnection {
         if matches!(event, ProtoEvent::Enter(_)) && !shared.client_manager.alive(handle) {
             return Err(LanMouseConnectionError::TargetEmulationDisabled);
         }
-        let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = event.into();
-        if let Err(e) = conn.send(&buf[..len]).await {
+        let message = match event {
+            ProtoEvent::Input(_) if capabilities.contains(Capabilities::TIMED) => Message::Timed {
+                sent: latency::clock_micros(),
+                event,
+            },
+            event => event.into(),
+        };
+        if let Err(e) = conn.send(message.encode().as_ref()).await {
             shared.disconnect(handle, &conn);
             return Err(e.into());
         }
@@ -642,14 +664,14 @@ mod tests {
         assert_eq!(client.fingerprint, handshake.server_fingerprint);
         let server = handshake.server.expect("connection");
 
-        let (buf, len): ([u8; MAX_EVENT_SIZE], usize) = ProtoEvent::Ping.into();
-        client.conn.send(&buf[..len]).await.expect("send");
-        let mut received = [0u8; MAX_EVENT_SIZE];
+        let ping = Message::from(ProtoEvent::Ping).encode();
+        client.conn.send(ping.as_ref()).await.expect("send");
+        let mut received = [0u8; MAX_MESSAGE_SIZE];
         let n = tokio::time::timeout(HANDSHAKE_TIMEOUT, server.recv(&mut received))
             .await
             .expect("no data received")
             .expect("recv");
-        assert_eq!(received[..n], buf[..len]);
+        assert_eq!(&received[..n], ping.as_ref());
     }
 
     #[tokio::test]
