@@ -1339,6 +1339,8 @@ mod tests {
             let event =
                 CGEvent::new_mouse_event(source, CGEventType::MouseMoved, at, CGMouseButton::Left)
                     .expect("mouse event");
+            // each of these is on its own, the cursor has not moved there from the last one
+            state.push = Default::default();
             event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, dx);
             let result = handle_tap_event(&gate, &mut state, CGEventType::MouseMoved, &event);
             assert_eq!(matches!(result, CallbackResult::Keep), keep, "{y} {dx}");
