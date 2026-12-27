@@ -222,6 +222,8 @@ struct Session {
     outbox: Outbox,
     /// whether the client supports [`PointerEvent::Scroll`]
     gestures: bool,
+    /// whether it supports that for a [`Wheel`](input_event::Wheel)
+    fine_wheel: bool,
     /// whether the client was told where the cursor appears and comes back
     placed: bool,
 }
@@ -707,6 +709,15 @@ impl CaptureTask {
                 }
                 Ok(())
             }
+            CaptureEvent::Wheel(wheel) => {
+                let fine = self.session.as_ref().is_some_and(|s| s.fine_wheel);
+                let event = match fine {
+                    true => wheel.into_event(),
+                    false => wheel.into_discrete(),
+                };
+                let event = CaptureEvent::Input(Event::Pointer(event));
+                self.forward(capture, handle, event).await
+            }
             event => self.forward(capture, handle, event).await,
         }
     }
@@ -782,7 +793,9 @@ impl CaptureTask {
         // `None` for the old format
         let mut on = None;
         let message: Message = match event {
-            CaptureEvent::Released | CaptureEvent::Crossed => unreachable!("handled above"),
+            CaptureEvent::Released | CaptureEvent::Crossed | CaptureEvent::Wheel(_) => {
+                unreachable!("handled above")
+            }
             CaptureEvent::Begin => match connection {
                 Some(connection) => {
                     self.repeat_before_entering(handle, now).await;
@@ -803,6 +816,8 @@ impl CaptureTask {
                         connection,
                         outbox,
                         gestures: capabilities.contains(Capabilities::SCROLL),
+                        fine_wheel: capabilities
+                            .contains(Capabilities::SCROLL | Capabilities::FINE_WHEEL),
                     });
                     on = Some(connection);
                     Message::Frame(frame)
@@ -1073,7 +1088,7 @@ impl<T> Drop for DropGuard<T> {
 mod tests {
     use super::*;
     use crate::{listen::tests::received, session::Inbox};
-    use input_event::{Scroll, ScrollPhase};
+    use input_event::{Scroll, ScrollPhase, Wheel, WheelKind};
     use lan_mouse_ipc::layout::{Link, Rect};
     use std::future::Future;
     use tokio::task::LocalSet;
@@ -1261,6 +1276,67 @@ mod tests {
                         message => panic!("{message:?}"),
                     });
                 let expected = expected.iter().map(|&e| Some(ProtoEvent::Input(e)));
+                assert!(events.eq(expected), "{capabilities:?}");
+            });
+        }
+    }
+
+    #[test]
+    fn scrolling_on_windows_depends_on_what_the_peer_supports() {
+        let wheel = |horizontal, delta, kind| Wheel {
+            horizontal,
+            delta,
+            kind,
+        };
+        let touchpad = WheelKind::Fine { inverted: true };
+        let wheels = [
+            wheel(false, 120, WheelKind::Notches),
+            wheel(false, 6, touchpad),
+            wheel(true, 6, touchpad),
+        ];
+        let discrete = |axis, value| Event::Pointer(PointerEvent::AxisDiscrete120 { axis, value });
+        let fine = |dx, dy, lines_x, lines_y| {
+            Event::Pointer(PointerEvent::Scroll(Scroll {
+                phase: ScrollPhase::None,
+                dx,
+                dy,
+                lines_x,
+                lines_y,
+            }))
+        };
+        let all = [
+            discrete(0, -120),
+            fine(0., -5., 0., -0.15),
+            fine(5., 0., 0.15, 0.),
+        ];
+        let before = [discrete(0, -120), discrete(0, -6), discrete(1, 6)];
+        let aacd1ff = Capabilities::SESSIONS | Capabilities::SCROLL;
+        for (capabilities, expected) in [
+            // macOS
+            (Capabilities::ALL, all),
+            // Linux and Windows, and 3ace091
+            (aacd1ff | Capabilities::LAYOUT, before),
+            (aacd1ff, before),
+            // 40c1699
+            (Capabilities::SESSIONS, before),
+            // v0.12.0
+            (Capabilities::NONE, before),
+        ] {
+            run(async {
+                let mut test = Test::with(capabilities).await;
+                test.enter().await;
+                // as if it was acknowledged
+                test.task.state = State::Sending;
+                received(&test.peer);
+                for wheel in wheels {
+                    test.event(CaptureEvent::Wheel(wheel)).await;
+                }
+                let events = received(&test.peer).into_iter().map(|m| match m {
+                    Message::Frame(frame) => frame.event,
+                    Message::Event(event) => Some(event),
+                    message => panic!("{message:?}"),
+                });
+                let expected = expected.map(|event| Some(ProtoEvent::Input(event)));
                 assert!(events.eq(expected), "{capabilities:?}");
             });
         }

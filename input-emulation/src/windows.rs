@@ -1,7 +1,7 @@
 use super::error::{EmulationError, WindowsEmulationCreationError};
 use input_event::{
     BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, KeyboardEvent, PointerEvent,
-    scancode,
+    natural_touchpad_scrolling, scancode,
 };
 
 use async_trait::async_trait;
@@ -19,7 +19,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{XBUTTON1, XBUTTON2};
 
-use super::{Emulation, EmulationHandle};
+use super::{
+    Emulation, EmulationHandle,
+    wheel::{Turn, Wheels},
+};
 
 const DEFAULT_REPEAT_DELAY: Duration = Duration::from_millis(500);
 const DEFAULT_REPEAT_INTERVAL: Duration = Duration::from_millis(32);
@@ -28,6 +31,7 @@ pub(crate) struct WindowsEmulation {
     repeat_task: Option<AbortHandle>,
     /// sub-pixel remainder of relative motion not yet injected
     motion_remainder: (f64, f64),
+    wheels: Wheels,
 }
 
 impl WindowsEmulation {
@@ -35,13 +39,18 @@ impl WindowsEmulation {
         Ok(Self {
             repeat_task: None,
             motion_remainder: (0.0, 0.0),
+            wheels: Wheels::default(),
         })
     }
 }
 
 #[async_trait]
 impl Emulation for WindowsEmulation {
-    async fn consume(&mut self, event: Event, _: EmulationHandle) -> Result<(), EmulationError> {
+    async fn consume(
+        &mut self,
+        event: Event,
+        handle: EmulationHandle,
+    ) -> Result<(), EmulationError> {
         match event {
             Event::Pointer(pointer_event) => match pointer_event {
                 PointerEvent::Motion { time: _, dx, dy } => {
@@ -63,14 +72,13 @@ impl Emulation for WindowsEmulation {
                     button,
                     state,
                 } => mouse_button(button, state),
-                PointerEvent::Axis {
-                    time: _,
-                    axis,
-                    value,
-                } => scroll(axis, value as i32),
-                PointerEvent::AxisDiscrete120 { axis, value } => scroll(axis, value),
-                // see `supports_gestures`
-                PointerEvent::Scroll(_) => {}
+                PointerEvent::Axis { .. }
+                | PointerEvent::AxisDiscrete120 { .. }
+                | PointerEvent::Scroll(_) => {
+                    let natural = natural_touchpad_scrolling;
+                    let turn = self.wheels.turn(&pointer_event, handle, natural);
+                    scroll(turn.unwrap_or_default());
+                }
             },
             Event::Keyboard(keyboard_event) => match keyboard_event {
                 KeyboardEvent::Key {
@@ -95,11 +103,16 @@ impl Emulation for WindowsEmulation {
 
     async fn create(&mut self, _handle: EmulationHandle) {}
 
-    async fn destroy(&mut self, _handle: EmulationHandle) {
+    async fn destroy(&mut self, handle: EmulationHandle) {
         self.motion_remainder = (0.0, 0.0);
+        self.wheels.remove(handle);
     }
 
     async fn terminate(&mut self) {}
+
+    fn supports_gestures(&self) -> bool {
+        true
+    }
 }
 
 impl WindowsEmulation {
@@ -195,22 +208,24 @@ fn mouse_button(button: u32, state: u32) {
     send_mouse_input(mi);
 }
 
-fn scroll(axis: u8, value: i32) {
-    // WHEEL is positive up but HWHEEL positive right, like lan-mouse's horizontal axis
-    let (event_type, value) = match axis {
-        0 => (MOUSEEVENTF_WHEEL, value.saturating_neg()),
-        1 => (MOUSEEVENTF_HWHEEL, value),
-        _ => return,
-    };
-    let mi = MOUSEINPUT {
-        dx: 0,
-        dy: 0,
-        mouseData: value as u32,
-        dwFlags: event_type,
-        time: 0,
-        dwExtraInfo: 0,
-    };
-    send_mouse_input(mi);
+fn scroll(turn: Turn) {
+    for (event_type, value) in [
+        (MOUSEEVENTF_WHEEL, turn.vertical),
+        (MOUSEEVENTF_HWHEEL, turn.horizontal),
+    ] {
+        if value == 0 {
+            continue;
+        }
+        let mi = MOUSEINPUT {
+            dx: 0,
+            dy: 0,
+            mouseData: value as u32,
+            dwFlags: event_type,
+            time: 0,
+            dwExtraInfo: 0,
+        };
+        send_mouse_input(mi);
+    }
 }
 
 fn key_event(key: u32, state: u8) {
@@ -253,4 +268,16 @@ fn linux_keycode_to_windows_scancode(linux_keycode: u32) -> Option<u16> {
         }
     };
     Some(windows_scancode as u16)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Otherwise it would get events without phases. This does not emulate anything.
+    #[test]
+    fn gestures_are_supported() {
+        let emulation = WindowsEmulation::new().expect("emulation");
+        assert!(emulation.supports_gestures());
+    }
 }

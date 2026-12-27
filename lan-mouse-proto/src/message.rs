@@ -52,6 +52,9 @@
 //! With [`Capabilities::SCROLL`], frames may contain scrolling with the phase of the
 //! gesture. Without it, only the older scroll events are sent.
 //!
+//! [`Capabilities::FINE_WHEEL`] says that this also works without a gesture, for
+//! touchpads and wheels on Windows. Others get the same events for these as before.
+//!
 //! With [`Capabilities::LAYOUT`], the listen side tells about its displays, so that
 //! the connect side can show them and knows where the cursor has to appear. The
 //! connect side has to say where the cursor comes back, because only its user has
@@ -103,8 +106,19 @@ impl Capabilities {
     /// [`Message::Displays`], [`Message::WayBack`], [`ProtoEvent::EnterAt`] and
     /// [`ProtoEvent::LeaveAt`]
     pub const LAYOUT: Self = Self(1 << 3);
+    /// [`PointerEvent::Scroll`](input_event::PointerEvent::Scroll) instead of
+    /// [`PointerEvent::AxisDiscrete120`](input_event::PointerEvent::AxisDiscrete120)
+    /// for a [`Wheel`](input_event::Wheel)
+    pub const FINE_WHEEL: Self = Self(1 << 4);
     /// everything this version supports
-    pub const ALL: Self = Self(Self::SESSIONS.0 | Self::SCROLL.0 | Self::LAYOUT.0);
+    pub const ALL: Self =
+        Self(Self::SESSIONS.0 | Self::SCROLL.0 | Self::LAYOUT.0 | Self::FINE_WHEEL.0);
+    /// What this version supports on this system. Only macOS scrolls by anything finer
+    /// than what a [`Wheel`](input_event::Wheel) consists of.
+    pub const LOCAL: Self = match cfg!(target_os = "macos") {
+        true => Self::ALL,
+        false => Self(Self::ALL.0 & !Self::FINE_WHEEL.0),
+    };
 
     pub fn contains(self, other: Self) -> bool {
         self & other == other
@@ -629,7 +643,7 @@ mod tests {
             ),
             (
                 hello(Capabilities::ALL),
-                [&old_hello[..], b"LM", &[0, 14]].concat(),
+                [&old_hello[..], b"LM", &[0, 30]].concat(),
             ),
             (Message::Frame(frame(None)), header.clone()),
             (
@@ -691,6 +705,18 @@ mod tests {
                 assert!(Message::decode(&bytes[..len]).is_err(), "{message:?} {len}");
             }
         }
+    }
+
+    /// Linux gets the same wheel events from Windows as before.
+    #[test]
+    fn only_macos_takes_fine_scrolling_of_wheels() {
+        let macos = cfg!(target_os = "macos");
+        assert_eq!(
+            Capabilities::LOCAL.contains(Capabilities::FINE_WHEEL),
+            macos
+        );
+        let others = Capabilities::LOCAL | Capabilities::FINE_WHEEL;
+        assert_eq!(others, Capabilities::ALL);
     }
 
     #[test]

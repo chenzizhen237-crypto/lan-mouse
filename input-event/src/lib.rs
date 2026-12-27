@@ -3,8 +3,14 @@ use std::fmt::{self, Debug, Display};
 pub mod error;
 pub mod scancode;
 mod scroll;
+#[cfg(windows)]
+mod touchpad;
+mod wheel;
 
 pub use scroll::{Scroll, ScrollPhase};
+#[cfg(windows)]
+pub use touchpad::natural_touchpad_scrolling;
+pub use wheel::{POINTS_PER_NOTCH, UNITS_PER_NOTCH, Wheel, WheelKind};
 
 #[cfg(all(unix, feature = "libei", not(target_os = "macos")))]
 mod libei;

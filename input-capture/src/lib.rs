@@ -11,7 +11,7 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use futures_core::Stream;
 
-use input_event::{Event, KeyboardEvent, scancode};
+use input_event::{Event, KeyboardEvent, Wheel, scancode};
 
 pub use error::{CaptureCreationError, CaptureError, InputCaptureError};
 
@@ -46,6 +46,11 @@ mod push;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod tap_health;
 
+// only Windows needs this, but it is tested everywhere
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod wheel;
+
 /// fallback input capture (does not produce events)
 mod dummy;
 
@@ -57,6 +62,9 @@ pub enum CaptureEvent {
     Begin,
     /// input event coming from capture handle
     Input(Event),
+    /// Scrolling on Windows. Which event it becomes depends on what the peer
+    /// supports.
+    Wheel(Wheel),
     /// the backend released the capture on its own, e.g. because the release
     /// bind was pressed or the consumer was too slow
     Released,
@@ -70,6 +78,7 @@ impl fmt::Display for CaptureEvent {
         match self {
             CaptureEvent::Begin => write!(f, "begin capture"),
             CaptureEvent::Input(e) => write!(f, "{e}"),
+            CaptureEvent::Wheel(wheel) => write!(f, "{wheel:?}"),
             CaptureEvent::Released => write!(f, "capture released"),
             CaptureEvent::Crossed => write!(f, "crossed closed position"),
         }

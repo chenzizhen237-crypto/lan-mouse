@@ -38,10 +38,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use input_event::{
     BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, KeyboardEvent, PointerEvent,
+    natural_touchpad_scrolling,
     scancode::{self, Linux},
 };
 
 use super::{CaptureEvent, Position, display_util};
+use crate::wheel::{WheelReader, WheelsWithoutRaw};
 
 pub(crate) struct EventThread {
     request_buffer: Arc<Mutex<Vec<ClientUpdate>>>,
@@ -138,6 +140,10 @@ thread_local! {
     static HOOK_MOVES_WITHOUT_RAW: Cell<u32> = const { Cell::new(0) };
     /// captured hook events of any kind seen since the last raw mouse input
     static HOOK_EVENTS_WITHOUT_RAW: Cell<u32> = const { Cell::new(0) };
+    /// the same for scrolling only, a touchpad may move the pointer with raw input
+    /// but not scroll
+    static HOOK_WHEELS_WITHOUT_RAW: Cell<WheelsWithoutRaw> = const { Cell::new(WheelsWithoutRaw::new()) };
+    static WHEEL_READER: RefCell<WheelReader> = const { RefCell::new(WheelReader::new()) };
     /// where the real cursor sat at the previous captured event
     static PARKED_AT: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
     /// captured events Windows let through anyway (hook timed out), and their distance
@@ -421,8 +427,26 @@ unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
 
     let events = HOOK_EVENTS_WITHOUT_RAW.get().saturating_add(1);
     HOOK_EVENTS_WITHOUT_RAW.set(events);
-    if wparam.0 != WM_MOUSEMOVE as usize && events <= RAW_INPUT_GRACE_EVENTS {
-        /* buttons and wheel are sent from raw input instead */
+    let raw_missing = events > RAW_INPUT_GRACE_EVENTS;
+
+    let message = wparam.0 as u32;
+    if message == WM_MOUSEWHEEL || message == WM_MOUSEHWHEEL {
+        let mut wheels = HOOK_WHEELS_WITHOUT_RAW.get();
+        let wheel_missing = wheels.hook();
+        HOOK_WHEELS_WITHOUT_RAW.set(wheels);
+
+        let mouse: MSLLHOOKSTRUCT = *(lparam.0 as *const MSLLHOOKSTRUCT);
+        let delta = (mouse.mouseData >> 16) as i16;
+        log::trace!("wheel in the hook: {delta}, flags: {:#x}", mouse.flags);
+        if raw_missing || wheel_missing {
+            /* the hook does not know the device, but most likely it is a touchpad */
+            send_wheel(pos, message == WM_MOUSEHWHEEL, delta, true, mouse.time);
+        }
+        return LRESULT(1);
+    }
+
+    if message != WM_MOUSEMOVE && !raw_missing {
+        /* buttons are sent from raw input instead */
         return LRESULT(1);
     }
 
@@ -527,6 +551,17 @@ fn handle_raw_input(lparam: LPARAM) {
         HOOK_MOVES_WITHOUT_RAW.set(0);
     }
 
+    let buttons = unsafe { mouse.Anonymous.Anonymous };
+    let wheel = raw_wheel(buttons.usButtonFlags, buttons.usButtonData);
+    /* documented for precision touchpads, but also the case for injected events */
+    let touchpad = raw.header.hDevice.0.is_null();
+    if let Some((_, delta)) = wheel {
+        let mut wheels = HOOK_WHEELS_WITHOUT_RAW.get();
+        wheels.raw();
+        HOOK_WHEELS_WITHOUT_RAW.set(wheels);
+        log::trace!("wheel in raw input: {delta}, without a device: {touchpad}");
+    }
+
     let Some(pos) = ACTIVE_CLIENT.get() else {
         return;
     };
@@ -548,10 +583,27 @@ fn handle_raw_input(lparam: LPARAM) {
         );
     }
 
-    let buttons = unsafe { mouse.Anonymous.Anonymous };
     let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
-    for event in raw_button_events(buttons.usButtonFlags, buttons.usButtonData, swapped) {
+    for event in raw_button_events(buttons.usButtonFlags, swapped) {
         send_raw_event(pos, event);
+    }
+    if let Some((horizontal, delta)) = wheel {
+        send_wheel(pos, horizontal, delta, touchpad, time);
+    }
+}
+
+fn send_wheel(pos: Position, horizontal: bool, delta: i16, touchpad: bool, time: u32) {
+    let wheel = WHEEL_READER.with_borrow_mut(|reader| {
+        reader.read(
+            horizontal,
+            delta,
+            touchpad,
+            time,
+            natural_touchpad_scrolling,
+        )
+    });
+    if let Err(e) = try_send_event(pos, CaptureEvent::Wheel(wheel)) {
+        log::warn!("e: {e}");
     }
 }
 
@@ -561,17 +613,26 @@ fn send_raw_event(pos: Position, event: PointerEvent) {
     }
 }
 
-/// Translate the button and wheel part of a raw input packet, which may contain
-/// several transitions at once. Raw input reports physical buttons, `swapped`
+/// Whether the wheel is the horizontal one, and how far it was turned. There is only
+/// room for one of them in a raw input packet.
+fn raw_wheel(flags: u16, data: u16) -> Option<(bool, i16)> {
+    let flags = flags as u32;
+    let horizontal = flags & RI_MOUSE_HWHEEL != 0;
+    /* the wheel delta is a signed value */
+    (horizontal || flags & RI_MOUSE_WHEEL != 0).then_some((horizontal, data as i16))
+}
+
+/// Translate the button part of a raw input packet, which may contain several
+/// transitions at once. Raw input reports physical buttons, `swapped`
 /// applies the user's primary button setting.
-fn raw_button_events(flags: u16, data: u16, swapped: bool) -> Vec<PointerEvent> {
+fn raw_button_events(flags: u16, swapped: bool) -> Vec<PointerEvent> {
     let (left, right) = if swapped {
         (BTN_RIGHT, BTN_LEFT)
     } else {
         (BTN_LEFT, BTN_RIGHT)
     };
     let flags = flags as u32;
-    let mut events: Vec<_> = [
+    [
         (RI_MOUSE_LEFT_BUTTON_DOWN, left, 1),
         (RI_MOUSE_LEFT_BUTTON_UP, left, 0),
         (RI_MOUSE_RIGHT_BUTTON_DOWN, right, 1),
@@ -590,23 +651,7 @@ fn raw_button_events(flags: u16, data: u16, swapped: bool) -> Vec<PointerEvent> 
         button,
         state,
     })
-    .collect();
-
-    /* the wheel delta is a signed value */
-    let delta = data as i16 as i32;
-    if flags & RI_MOUSE_WHEEL != 0 {
-        events.push(PointerEvent::AxisDiscrete120 {
-            axis: 0,
-            value: -delta,
-        });
-    }
-    if flags & RI_MOUSE_HWHEEL != 0 {
-        events.push(PointerEvent::AxisDiscrete120 {
-            axis: 1, // Horizontal
-            value: delta,
-        });
-    }
-    events
+    .collect()
 }
 
 static DISPLAY_RESOLUTION_GENERATION: AtomicI32 = AtomicI32::new(1);
@@ -782,10 +827,6 @@ fn to_mouse_event(wparam: WPARAM, lparam: LPARAM) -> Option<PointerEvent> {
                 dy,
             })
         }
-        WPARAM(p) if p == WM_MOUSEWHEEL as usize => Some(PointerEvent::AxisDiscrete120 {
-            axis: 0,
-            value: -(mouse_low_level.mouseData as i32 >> 16),
-        }),
         WPARAM(p) if p == WM_XBUTTONDOWN as usize || p == WM_XBUTTONUP as usize => {
             let hb = mouse_low_level.mouseData >> 16;
             let button = match hb {
@@ -802,10 +843,6 @@ fn to_mouse_event(wparam: WPARAM, lparam: LPARAM) -> Option<PointerEvent> {
                 state: if p == WM_XBUTTONDOWN as usize { 1 } else { 0 },
             })
         }
-        WPARAM(p) if p == WM_MOUSEHWHEEL as usize => Some(PointerEvent::AxisDiscrete120 {
-            axis: 1, // Horizontal
-            value: mouse_low_level.mouseData as i32 >> 16,
-        }),
         w => {
             log::warn!("unknown mouse event: {w:?}");
             None
@@ -827,7 +864,7 @@ mod tests {
 
     #[test]
     fn raw_buttons() {
-        assert_eq!(raw_button_events(0, 0, false), vec![]);
+        assert_eq!(raw_button_events(0, false), vec![]);
         for (flag, btn, state) in [
             (0x001, BTN_LEFT, 1),
             (0x002, BTN_LEFT, 0),
@@ -840,38 +877,31 @@ mod tests {
             (0x100, BTN_FORWARD, 1),
             (0x200, BTN_FORWARD, 0),
         ] {
-            assert_eq!(raw_button_events(flag, 0, false), vec![button(btn, state)]);
+            assert_eq!(raw_button_events(flag, false), vec![button(btn, state)]);
         }
     }
 
     #[test]
     fn raw_buttons_combined_in_one_packet() {
         assert_eq!(
-            raw_button_events(0x001 | 0x008, 0, false),
+            raw_button_events(0x001 | 0x008, false),
             vec![button(BTN_LEFT, 1), button(BTN_RIGHT, 0)]
         );
     }
 
     #[test]
     fn raw_buttons_swapped() {
-        assert_eq!(
-            raw_button_events(0x001, 0, true),
-            vec![button(BTN_RIGHT, 1)]
-        );
-        assert_eq!(raw_button_events(0x008, 0, true), vec![button(BTN_LEFT, 0)]);
-        assert_eq!(
-            raw_button_events(0x010, 0, true),
-            vec![button(BTN_MIDDLE, 1)]
-        );
+        assert_eq!(raw_button_events(0x001, true), vec![button(BTN_RIGHT, 1)]);
+        assert_eq!(raw_button_events(0x008, true), vec![button(BTN_LEFT, 0)]);
+        assert_eq!(raw_button_events(0x010, true), vec![button(BTN_MIDDLE, 1)]);
     }
 
     #[test]
-    fn raw_wheel() {
-        let down = -120i16 as u16;
-        let axis = |axis, value| vec![PointerEvent::AxisDiscrete120 { axis, value }];
-        assert_eq!(raw_button_events(0x400, 120, false), axis(0, -120));
-        assert_eq!(raw_button_events(0x400, down, false), axis(0, 120));
-        assert_eq!(raw_button_events(0x800, 120, false), axis(1, 120));
-        assert_eq!(raw_button_events(0x800, down, false), axis(1, -120));
+    fn raw_wheel_deltas() {
+        assert_eq!(raw_wheel(0x001, 120), None);
+        for delta in [1, -1, 120, -120, i16::MAX, i16::MIN] {
+            assert_eq!(raw_wheel(0x400, delta as u16), Some((false, delta)));
+            assert_eq!(raw_wheel(0x800, delta as u16), Some((true, delta)));
+        }
     }
 }

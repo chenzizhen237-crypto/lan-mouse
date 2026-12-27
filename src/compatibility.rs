@@ -292,7 +292,7 @@ fn both_ends_of_this_version_use_sessions() {
         let mut emulation = emulation(listener);
         let (mut connection, handle) = connection(addr, client, &server);
         eventually("negotiated", || {
-            connection.capabilities(handle) == Capabilities::ALL && connection.link(handle).alive
+            connection.capabilities(handle) == Capabilities::LOCAL && connection.link(handle).alive
         })
         .await;
 

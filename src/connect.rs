@@ -366,7 +366,7 @@ impl Shared {
                     // Every time: a peer which repeats it has missed our reply.
                     let reply = Message::Hello {
                         commit: local_commit(),
-                        capabilities: Capabilities::ALL,
+                        capabilities: Capabilities::LOCAL,
                     };
                     if let Err(e) = conn.send(reply.encode().as_ref()).await {
                         log::debug!("hello reply to {addr} failed: {e}");

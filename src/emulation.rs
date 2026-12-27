@@ -280,7 +280,7 @@ impl Connection {
 fn hello() -> Message {
     Message::Hello {
         commit: local_commit(),
-        capabilities: Capabilities::ALL,
+        capabilities: Capabilities::LOCAL,
     }
 }
 

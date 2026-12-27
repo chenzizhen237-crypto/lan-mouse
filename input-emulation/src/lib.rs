@@ -35,6 +35,11 @@ mod cursor;
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod key_repeat;
 
+// only Windows needs this, but it is tested everywhere
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
+mod wheel;
+
 /// fallback input emulation (logs events)
 mod dummy;
 mod error;
@@ -238,11 +243,15 @@ impl InputEmulation {
             Backend::MacOs => Box::new(macos::MacOSEmulation::new()?),
             Backend::Dummy => Box::new(dummy::DummyEmulation::new()),
         };
-        Ok(Self {
+        Ok(Self::with_emulation(emulation))
+    }
+
+    fn with_emulation(emulation: Box<dyn Emulation>) -> Self {
+        Self {
             emulation,
             handles: HashSet::new(),
             pressed: HashMap::new(),
-        })
+        }
     }
 
     pub async fn new(
@@ -463,11 +472,7 @@ mod tests {
     fn emulation_with(gestures: bool) -> (InputEmulation, Arc<Mutex<Vec<Event>>>) {
         let recorder = Recorder(Default::default(), gestures);
         let events = recorder.0.clone();
-        let emulation = InputEmulation {
-            emulation: Box::new(recorder),
-            handles: HashSet::new(),
-            pressed: HashMap::new(),
-        };
+        let emulation = InputEmulation::with_emulation(Box::new(recorder));
         (emulation, events)
     }
 

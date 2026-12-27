@@ -140,8 +140,8 @@ as before. So far only macOS knows its displays.
 ## Touchpad Gestures
 Scrolling with a touchpad consists of a gesture, which begins, changes and ends, and of the momentum after it. If both
 devices support it, each scroll event contains its phase and its distance on both axes, in points and in lines with
-fractions. So far only macOS captures and emulates this. Other backends, and devices without this capability, get the
-same scroll events as before.
+fractions. Only macOS captures this, macOS and Windows emulate it. Other backends, and devices without this capability,
+get the same scroll events as before.
 
 - Momentum is only created by the device with the touchpad. The other device never adds its own.
 - The sign does not depend on natural scrolling, see `input-event/src/scroll.rs`. Each device applies its own setting.
@@ -151,6 +151,15 @@ same scroll events as before.
 - Events are only merged within a phase, and only if the sending device cannot keep up.
 
 Ordinary mouse wheels use a separate event, in units of a 120th of a notch.
+
+Windows only knows wheels, so a touchpad is one which is turned by less than a notch, without a beginning and an end:
+
+- Windows to macOS: anything but whole notches is sent as fine scrolling without a phase. macOS announces a separate
+  capability for that, all others get wheel events as before. 120 units are 100 points or 3 lines.
+- macOS to Windows: the same conversion of points. Fractions of a unit are kept for each device until the next gesture.
+- Windows applies its touchpad scroll direction before anybody can see it, so that is undone when sending. When receiving,
+  it is applied to touchpad gestures. Neither concerns ordinary wheels.
+- How far a unit scrolls is up to the app and the "lines to scroll" setting, as for a wheel of that device.
 
 ## Smooth Motion
 On a wireless network, events often arrive in bursts. Frames contain the time when they were sent, so the receiving device

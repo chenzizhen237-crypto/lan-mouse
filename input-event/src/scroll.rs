@@ -11,13 +11,8 @@ use crate::PointerEvent;
 /// uses natural scrolling. This is the opposite of [`PointerEvent::AxisDiscrete120`]
 /// on both axes.
 ///
-/// A system which only has wheels can use three lines per notch and ten points per
-/// line. That is on Windows, where a notch is a `delta` of 120:
-///
-/// ```text
-/// WM_MOUSEWHEEL   (positive: away from the user)  lines_y =  delta / 40
-/// WM_MOUSEHWHEEL  (positive: to the right)        lines_x = -delta / 40
-/// ```
+/// Windows reports touchpads as wheels, see [`Wheel`](crate::Wheel) for the
+/// conversion.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Scroll {
     pub phase: ScrollPhase,
