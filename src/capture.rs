@@ -763,8 +763,9 @@ impl CaptureTask {
         if event == CaptureEvent::Begin {
             // Other backends do not tell where it was. They may have captured because of
             // the user, so nothing changes for them.
-            let is_client = |addr| self.conn.is_from(handle, addr);
-            if crossed_at.is_some() && self.control.is_taken(is_client, Instant::now()) {
+            let peer = self.conn.fingerprint(handle);
+            let is_taken = peer.is_some_and(|peer| self.control.is_taken(&peer, Instant::now()));
+            if crossed_at.is_some() && is_taken {
                 log::info!("not entering client {handle}, which has just controlled this device");
                 return self.release_capture(capture).await;
             }
@@ -1518,8 +1519,7 @@ mod tests {
         run(async {
             let mut test = Test::new().await;
             let begin = CaptureEvent::Begin;
-            let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 9));
-            let other = std::net::SocketAddr::from(([127, 0, 0, 2], 9));
+            let (peer, other) = ("fingerprint", "another");
             let now = Instant::now();
             // The peer has entered while the cursor crosses the edge here, or has just
             // left. An hour in the future, so that a slow test does not matter.
@@ -1544,7 +1544,7 @@ mod tests {
             // soon after, it can be entered again
             let control = Control::default();
             control.taken(peer, now);
-            let is_taken = |ms: u32| control.is_taken(|addr| addr == peer, now + MS * ms);
+            let is_taken = |ms: u32| control.is_taken(peer, now + MS * ms);
             assert!(is_taken(0) && is_taken(100) && !is_taken(200));
         });
     }

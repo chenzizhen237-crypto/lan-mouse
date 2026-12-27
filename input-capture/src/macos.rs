@@ -187,9 +187,9 @@ fn lines(slot: Slot, edge: &Edge, bounds: &Bounds) -> Vec<Line> {
     all.map(|(pos, at)| Line { slot, pos, at }).collect()
 }
 
-/// What is in the way of this motion, see [`Push`] for whether it is crossed. What the user has put at a part of an edge comes
-/// before what is at the whole side. Beyond that, in a corner for instance, an open
-/// one is preferred.
+/// What is in the way of this motion, see [`Push`] for whether it is crossed. What the
+/// user has put at a part of an edge comes before what is at the whole side. Beyond that,
+/// in a corner for instance, an open one is preferred.
 fn crossed(
     edges: &[(Slot, Edge)],
     bounds: &Bounds,

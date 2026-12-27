@@ -620,7 +620,9 @@ impl ListenTask {
     async fn handle_event(&mut self, event: ProtoEvent, addr: SocketAddr, timing: Timing) {
         if !matches!(event, ProtoEvent::Leave(_)) {
             // before any of it can come back through the capture
-            self.control.taken(addr, Instant::now());
+            if let Some(connection) = self.connections.get(&addr) {
+                self.control.taken(&connection.fingerprint, Instant::now());
+            }
         }
         match event {
             ProtoEvent::Enter(pos) | ProtoEvent::EnterAt { pos, .. } => {
@@ -1195,11 +1197,10 @@ mod tests {
             for (message, taken) in [(ENTER, true), (input(1), true), (LEAVE, false)] {
                 let mut test = Test::new().await;
                 test.send(0, 0, message).await;
-                let addr = test.addrs[0];
                 // as of then, so that a slow test does not matter
-                let is_taken = |peer| test.task.control.is_taken(|a| a == peer, test.start);
-                assert_eq!(is_taken(addr), taken, "{message:?}");
-                assert!(!is_taken(test.addrs[1]));
+                let is_taken = |peer| test.task.control.is_taken(peer, test.start);
+                assert_eq!(is_taken("fingerprint"), taken, "{message:?}");
+                assert!(!is_taken("another"));
             }
         });
     }

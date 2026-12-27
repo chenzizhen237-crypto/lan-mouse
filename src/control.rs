@@ -8,7 +8,6 @@
 use std::{
     cell::RefCell,
     collections::HashMap,
-    net::SocketAddr,
     rc::Rc,
     time::{Duration, Instant},
 };
@@ -18,23 +17,29 @@ use std::{
 const SETTLE: Duration = Duration::from_millis(150);
 
 /// Shared by the emulation, which knows first, and the capture.
+///
+/// Peers are known by the fingerprint of their certificate. They may use different
+/// addresses for the connections in both directions.
 #[derive(Clone, Default)]
-pub(crate) struct Control(Rc<RefCell<HashMap<SocketAddr, Instant>>>);
+pub(crate) struct Control(Rc<RefCell<HashMap<String, Instant>>>);
 
 impl Control {
     /// Input of this peer takes effect, or it has entered.
-    pub(crate) fn taken(&self, addr: SocketAddr, now: Instant) {
+    pub(crate) fn taken(&self, fingerprint: &str, now: Instant) {
         let mut peers = self.0.borrow_mut();
+        if let Some(last) = peers.get_mut(fingerprint) {
+            *last = now;
+            return;
+        }
         peers.retain(|_, last| now.saturating_duration_since(*last) < SETTLE);
-        peers.insert(addr, now);
+        peers.insert(fingerprint.to_owned(), now);
     }
 
-    /// Whether the cursor may still move because of a peer which `is_client`, so that this
-    /// must not be entered.
-    pub(crate) fn is_taken(&self, is_client: impl Fn(SocketAddr) -> bool, now: Instant) -> bool {
-        self.0
-            .borrow()
-            .iter()
-            .any(|(&addr, &last)| now.saturating_duration_since(last) < SETTLE && is_client(addr))
+    /// Whether the cursor may still move because of this peer, so that it must not be
+    /// entered.
+    pub(crate) fn is_taken(&self, fingerprint: &str, now: Instant) -> bool {
+        let peers = self.0.borrow();
+        let last = peers.get(fingerprint);
+        last.is_some_and(|&last| now.saturating_duration_since(last) < SETTLE)
     }
 }
