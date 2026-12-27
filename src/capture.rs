@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     arrangement::Route,
     connect::{ConnectionId, LanMouseConnection},
+    control::Control,
     edges::{Action, Crossed, Edges},
     latency::{self, Stage},
     peer_health::HEARTBEAT_INTERVAL,
@@ -98,6 +99,7 @@ impl Capture {
     pub(crate) fn new(
         backend: Option<input_capture::Backend>,
         conn: LanMouseConnection,
+        control: Control,
         release_bind: Vec<scancode::Linux>,
         window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
         notify_startup: Option<CancellationToken>,
@@ -114,6 +116,7 @@ impl Capture {
             routes: Default::default(),
             arranged: Default::default(),
             conn,
+            control,
             session: None,
             leaving: vec![],
             next_session: 1,
@@ -241,6 +244,8 @@ struct CaptureTask {
     backend: Option<input_capture::Backend>,
     cancellation_token: CancellationToken,
     conn: LanMouseConnection,
+    /// who has just controlled this device
+    control: Control,
     /// what the active client was sent, if it supports sessions
     session: Option<Session>,
     /// sessions whose end was not acknowledged yet
@@ -755,6 +760,17 @@ impl CaptureTask {
             return Ok(());
         }
 
+        if event == CaptureEvent::Begin {
+            // Other backends do not tell where it was. They may have captured because of
+            // the user, so nothing changes for them.
+            let is_client = |addr| self.conn.is_from(handle, addr);
+            if crossed_at.is_some() && self.control.is_taken(is_client, Instant::now()) {
+                log::info!("not entering client {handle}, which has just controlled this device");
+                return self.release_capture(capture).await;
+            }
+            log::debug!("client {handle} is entered at {crossed_at:?}");
+        }
+
         let opposite_pos = to_proto_pos(pos.opposite());
 
         let capabilities = self.conn.capabilities(handle);
@@ -1107,6 +1123,7 @@ mod tests {
                     backend,
                     cancellation_token: CancellationToken::new(),
                     conn,
+                    control: Default::default(),
                     session: None,
                     leaving: vec![],
                     next_session: 1,
@@ -1493,6 +1510,42 @@ mod tests {
                 assert_eq!(test.task.active_client, None);
                 assert_eq!(test.cursor(), expected);
             }
+        });
+    }
+
+    #[test]
+    fn two_devices_never_enter_each_other_at_the_same_time() {
+        run(async {
+            let mut test = Test::new().await;
+            let begin = CaptureEvent::Begin;
+            let peer = std::net::SocketAddr::from(([127, 0, 0, 1], 9));
+            let other = std::net::SocketAddr::from(([127, 0, 0, 2], 9));
+            let now = Instant::now();
+            // The peer has entered while the cursor crosses the edge here, or has just
+            // left. An hour in the future, so that a slow test does not matter.
+            let hour = MS * 3_600_000;
+            test.task.control.taken(peer, now + hour);
+            received(&test.peer);
+            test.event(begin).await;
+            assert_eq!(test.task.active_client, None);
+            assert_eq!(received(&test.peer), []);
+            // something else controls this device
+            test.task.control = Default::default();
+            test.task.control.taken(other, now + hour);
+            test.event(begin).await;
+            assert_eq!(test.task.active_client, Some(test.handle));
+            // the peer enters nevertheless, because it did not know: this gives way
+            test.task
+                .release_at(&mut test.capture, Some((700, 800)))
+                .await
+                .unwrap();
+            assert_eq!(test.task.active_client, None);
+
+            // soon after, it can be entered again
+            let control = Control::default();
+            control.taken(peer, now);
+            let is_taken = |ms: u32| control.is_taken(|addr| addr == peer, now + MS * ms);
+            assert!(is_taken(0) && is_taken(100) && !is_taken(200));
         });
     }
 

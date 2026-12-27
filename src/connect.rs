@@ -511,6 +511,13 @@ impl LanMouseConnection {
         }
     }
 
+    /// Whether this is an address of the client.
+    pub(crate) fn is_from(&self, handle: ClientHandle, addr: SocketAddr) -> bool {
+        let clients = &self.shared.client_manager;
+        let active = clients.active_addr(handle).map(|active| active.ip());
+        active == Some(addr.ip()) || clients.get_client(addr) == Some(handle)
+    }
+
     /// What may be sent to the peer of a client.
     pub(crate) fn capabilities(&self, handle: ClientHandle) -> Capabilities {
         let peers = self.shared.peers.borrow();

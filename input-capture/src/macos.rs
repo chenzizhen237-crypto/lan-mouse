@@ -6,6 +6,7 @@ use super::{
         Consumer, Cursor, Failure, Gate, Gesture, Held, Producer, QUEUE_CAPACITY, Route, SLOTS,
         Slot, WATCHDOG_INTERVAL_MS,
     },
+    push::{Line, Motion, Push},
     tap_health::{Health, Probe, Verdict},
 };
 use async_trait::async_trait;
@@ -147,15 +148,6 @@ pub(crate) fn displays() -> Option<Vec<Display>> {
     Some(displays.collect())
 }
 
-/// motion of the cursor, and where it is
-#[derive(Clone, Copy, Debug)]
-struct Motion {
-    x: f64,
-    y: f64,
-    dx: f64,
-    dy: f64,
-}
-
 impl Motion {
     /// Whether it goes beyond an edge. The cursor can rest exactly on the left / top
     /// edge, so the motion must also point towards it. Otherwise moving along the
@@ -187,16 +179,15 @@ impl Motion {
     }
 }
 
-/// which capture begins, and where
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Crossing {
-    slot: Slot,
-    pos: Position,
-    /// where the edge is
-    at: f64,
+/// Everything this edge is made of.
+fn lines(slot: Slot, edge: &Edge, bounds: &Bounds) -> Vec<Line> {
+    let barriers = edge.barriers.iter().map(|b| (b.pos, f64::from(b.at)));
+    let whole = edge.whole.map(|pos| (pos, bounds.side(pos)));
+    let all = barriers.chain(whole);
+    all.map(|(pos, at)| Line { slot, pos, at }).collect()
 }
 
-/// What is crossed by this motion. What the user has put at a part of an edge comes
+/// What is in the way of this motion, see [`Push`] for whether it is crossed. What the user has put at a part of an edge comes
 /// before what is at the whole side. Beyond that, in a corner for instance, an open
 /// one is preferred.
 fn crossed(
@@ -204,7 +195,7 @@ fn crossed(
     bounds: &Bounds,
     is_open: impl Fn(Slot) -> bool,
     motion: Motion,
-) -> Option<Crossing> {
+) -> Option<Line> {
     let barriers = edges.iter().flat_map(|(slot, edge)| {
         let barriers = edge.barriers.iter();
         let crossed = barriers.filter(|barrier| motion.crosses_barrier(barrier));
@@ -221,7 +212,7 @@ fn crossed(
     let (_, slot, pos, at) = barriers
         .chain(sides)
         .min_by_key(|&(rank, slot, ..)| rank + u8::from(!is_open(slot)))?;
-    Some(Crossing { slot, pos, at })
+    Some(Line { slot, pos, at })
 }
 
 type EdgesReceiver = std::sync::mpsc::Receiver<Vec<(Slot, Edge)>>;
@@ -230,12 +221,14 @@ type EdgesReceiver = std::sync::mpsc::Receiver<Vec<(Slot, Edge)>>;
 struct InputCaptureState {
     /// position where the cursor was captured
     enter_position: Option<CGPoint>,
+    displays: Vec<Display>,
     /// bounds of the input capture area
     bounds: Bounds,
     /// where each capture begins
     edges: Vec<(Slot, Edge)>,
     /// Changes of that. A channel, because this thread must not wait for a lock.
     edges_rx: EdgesReceiver,
+    push: Push,
     /// current state of modifier keys
     modifier_state: XMods,
     /// who saw which key go down
@@ -273,9 +266,11 @@ impl InputCaptureState {
             .take();
         let mut res = Self {
             enter_position: None,
+            displays: vec![],
             bounds: Bounds::default(),
             edges: vec![],
             edges_rx,
+            push: Default::default(),
             modifier_state: Default::default(),
             held: Default::default(),
             gesture: resume_gesture(interrupted, now_ms()),
@@ -285,7 +280,15 @@ impl InputCaptureState {
         Ok(res)
     }
 
-    fn crossed(&self, gate: &Gate, event: &CGEvent) -> Option<Crossing> {
+    fn set_edges(&mut self, edges: Vec<(Slot, Edge)>) {
+        let changed = edges.iter().filter(|edge| !self.edges.contains(edge));
+        let changed = changed.flat_map(|(slot, edge)| lines(*slot, edge, &self.bounds));
+        self.push.changed(changed);
+        self.edges = edges;
+    }
+
+    /// The cursor has moved while nothing was captured. Returns what it has crossed.
+    fn crossed(&mut self, gate: &Gate, event: &CGEvent, dragged: bool, now: u64) -> Option<Line> {
         let location = event.location();
         let motion = Motion {
             x: location.x,
@@ -293,22 +296,33 @@ impl InputCaptureState {
             dx: event.get_double_value_field(EventField::MOUSE_EVENT_DELTA_X),
             dy: event.get_double_value_field(EventField::MOUSE_EVENT_DELTA_Y),
         };
-        crossed(&self.edges, &self.bounds, |slot| gate.is_open(slot), motion)
+        if dragged {
+            self.push.moved(motion);
+            return None;
+        }
+        let line = crossed(&self.edges, &self.bounds, |slot| gate.is_open(slot), motion);
+        let crosses = self.push.crosses(line, motion, &self.displays, now);
+        line.filter(|_| crosses)
     }
 
     // Get the max bounds of all displays
     fn update_bounds(&mut self) -> Result<(), MacosCaptureCreationError> {
         // not from the previous bounds, as displays may have been removed
-        if let Some(bounds) = Bounds::around(&displays().unwrap_or_default()) {
+        let displays = displays().unwrap_or_default();
+        if let Some(bounds) = Bounds::around(&displays) {
             self.bounds = bounds;
+            self.displays = displays;
         }
         log::debug!("Updated displays bounds: {0:?}", self.bounds);
         Ok(())
     }
 
     /// remember where the cursor has to stay while captured
-    fn start_capture(&mut self, gate: &Gate, event: &CGEvent, crossing: Crossing) {
-        let Crossing { pos, at, .. } = crossing;
+    fn start_capture(&mut self, gate: &Gate, event: &CGEvent, crossing: Line) {
+        let edges = self.edges.iter();
+        let lines = edges.flat_map(|(slot, edge)| lines(*slot, edge, &self.bounds));
+        self.push.crossed(lines.collect());
+        let Line { pos, at, .. } = crossing;
         let mut location = event.location();
         let edge_offset = 1.0;
         // move cursor location to display bounds
@@ -626,8 +640,14 @@ fn handle_tap_event(
     let mut session = gate.session();
 
     // Did we cross a barrier?
-    if session.is_none() && matches!(event_type, CGEventType::MouseMoved) {
-        if let Some(crossing) = state.crossed(gate, cg_ev) {
+    let dragged = matches!(
+        event_type,
+        CGEventType::LeftMouseDragged
+            | CGEventType::RightMouseDragged
+            | CGEventType::OtherMouseDragged
+    );
+    if session.is_none() && (dragged || matches!(event_type, CGEventType::MouseMoved)) {
+        if let Some(crossing) = state.crossed(gate, cg_ev, dragged, now) {
             let (slot, location) = (crossing.slot, cg_ev.location());
             gate.set_crossed_at(CrossedAt {
                 pos: crossing.pos,
@@ -765,8 +785,8 @@ fn create_event_tap(
                     log::info!("display reconfigured: {:?}", state.bounds);
                 }
             }
-            if let Some(edges) = state.edges_rx.try_iter().last() {
-                state.edges = edges;
+            while let Ok(edges) = state.edges_rx.try_recv() {
+                state.set_edges(edges);
             }
             handle_tap_event(&gate, &mut state, event_type, cg_ev)
         };
@@ -1273,10 +1293,12 @@ mod tests {
         let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
         let state = InputCaptureState {
             enter_position: None,
+            displays: vec![],
             bounds,
             edges,
             // nothing changes
             edges_rx: std::sync::mpsc::channel().1,
+            push: Default::default(),
             modifier_state: Default::default(),
             held: Default::default(),
             gesture: Default::default(),
@@ -1305,12 +1327,12 @@ mod tests {
         let mut consumer = Consumer::new(rx);
         for (y, dx, keep, begins) in [
             // beside both of them
-            (800., 5, true, None),
+            (800., 20, true, None),
             // away from it
             (100., -5, true, None),
             // only reported
-            (500., 5, true, Some((2, CaptureEvent::Crossed))),
-            (100., 5, false, Some((1, CaptureEvent::Begin))),
+            (500., 20, true, Some((2, CaptureEvent::Crossed))),
+            (100., 20, false, Some((1, CaptureEvent::Begin))),
         ] {
             let source = CGEventSource::new(CGEventSourceStateID::Private).expect("event source");
             let at = CGPoint::new(1499.5, y);
@@ -1338,6 +1360,53 @@ mod tests {
         }
         // it is kept at the edge
         assert_eq!(*cursor.0.lock().unwrap(), [(1499., 100.)]);
+        // it would leave its gesture to the other test
+        std::mem::forget(state);
+    }
+
+    /// These only exist in memory as well.
+    #[test]
+    fn touching_an_edge_does_not_cross_it() {
+        let gate = Gate::new(Box::new(FakeCursor::default()));
+        gate.renew(now_ms() + 60_000);
+        gate.set_open(1, true);
+        let display = Display {
+            x: 0,
+            y: 0,
+            width: 1500,
+            height: 1000,
+        };
+        let bounds = Bounds::around(&[display]).expect("bounds");
+        let (mut state, _rx) = tap_state(vec![], bounds);
+        state.displays = vec![display];
+        state.set_edges(vec![(1, right(0, 1000))]);
+        let mut moved = |event_type, x: f64, y: f64, dx: i64| {
+            let source = CGEventSource::new(CGEventSourceStateID::Private).expect("event source");
+            let at = CGPoint::new(x, y);
+            let event = CGEvent::new_mouse_event(source, event_type, at, CGMouseButton::Left)
+                .expect("mouse event");
+            event.set_integer_value_field(EventField::MOUSE_EVENT_DELTA_X, dx);
+            handle_tap_event(&gate, &mut state, event_type, &event);
+            let captured = gate.session().is_some();
+            gate.release();
+            captured
+        };
+        use CGEventType::{LeftMouseDragged, MouseMoved};
+        // into the corner, and against it
+        for (x, dx) in [(1300., 150), (1450., 150), (1499., 100), (1499., 30)] {
+            assert!(!moved(MouseMoved, x, 5., dx), "{x}");
+        }
+        // something is dragged there
+        assert!(!moved(LeftMouseDragged, 1499., 500., 300));
+        assert!(!moved(MouseMoved, 1400., 500., -99));
+        // it is not there yet
+        assert!(!moved(MouseMoved, 1450., 500., 50));
+        assert!(moved(MouseMoved, 1499., 500., 80));
+        // back again, and a hand which is not steady
+        for (x, dx) in [(1499., 2), (1498., -1), (1499., 5), (1499., 5), (1499., 5)] {
+            assert!(!moved(MouseMoved, x, 500., dx), "{x} {dx}");
+        }
+        assert!(moved(MouseMoved, 1499., 500., 60));
         // it would leave its gesture to the other test
         std::mem::forget(state);
     }

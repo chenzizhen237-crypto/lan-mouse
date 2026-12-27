@@ -174,7 +174,13 @@ fn connection(
 /// what the daemon uses to accept other devices, without emulating anything
 fn emulation(listener: LanMouseListener) -> Emulation {
     let backend = Some(input_emulation::Backend::Dummy);
-    Emulation::new(backend, listener, Arc::new(Mutex::new(None)), None)
+    Emulation::new(
+        backend,
+        listener,
+        Default::default(),
+        Arc::new(Mutex::new(None)),
+        None,
+    )
 }
 
 #[test]

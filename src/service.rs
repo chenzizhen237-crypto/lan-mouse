@@ -4,6 +4,7 @@ use crate::{
     client::ClientManager,
     config::{Config, ConfigClient},
     connect::LanMouseConnection,
+    control::Control,
     crypto,
     dns::{DnsEvent, DnsResolver},
     emulation::{Emulation, EmulationEvent},
@@ -217,9 +218,11 @@ impl Service {
                 }
             });
         }
+        let control = Control::default();
         let capture = Capture::new(
             capture_backend,
             conn,
+            control.clone(),
             config.release_bind(),
             Arc::clone(&capture_window_id),
             notify_window_id.clone(),
@@ -228,6 +231,7 @@ impl Service {
         let emulation = Emulation::new(
             emulation_backend,
             listener,
+            control,
             Arc::clone(&emulation_window_id),
             notify_window_id.clone(),
         );

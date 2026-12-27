@@ -41,6 +41,9 @@ mod x11;
 mod gate;
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod push;
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod tap_health;
 
 /// fallback input capture (does not produce events)

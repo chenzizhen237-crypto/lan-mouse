@@ -1,6 +1,7 @@
 use crate::arrangement::{self, Side};
 use crate::capture::{from_proto_pos, sleep_until, to_proto_pos};
 use crate::config::local_commit;
+use crate::control::Control;
 use crate::latency::{self, Arrivals, Stage};
 use crate::listen::{LanMouseListener, ListenEvent, ListenerCreationError};
 use crate::pacer::{Pacer, Timing};
@@ -126,6 +127,7 @@ impl Emulation {
     pub(crate) fn new(
         backend: Option<input_emulation::Backend>,
         listener: LanMouseListener,
+        control: Control,
         window_id: Arc<Mutex<Option<WindowIdentifier>>>,
         notify_startup: Option<CancellationToken>,
     ) -> Self {
@@ -140,6 +142,7 @@ impl Emulation {
             connections: HashMap::new(),
             peers: HashMap::new(),
             deliveries: vec![],
+            control,
             displays: Default::default(),
             displays_sent: None,
         };
@@ -290,6 +293,8 @@ struct ListenTask {
     /// peers which were heard of recently
     peers: HashMap<SocketAddr, PeerSilence>,
     deliveries: Vec<Delivery>,
+    /// tells the capture whose input takes effect
+    control: Control,
     displays: List<DisplayBounds>,
     displays_sent: Option<Instant>,
 }
@@ -613,6 +618,10 @@ impl ListenTask {
 
     /// An event which takes effect now.
     async fn handle_event(&mut self, event: ProtoEvent, addr: SocketAddr, timing: Timing) {
+        if !matches!(event, ProtoEvent::Leave(_)) {
+            // before any of it can come back through the capture
+            self.control.taken(addr, Instant::now());
+        }
         match event {
             ProtoEvent::Enter(pos) | ProtoEvent::EnterAt { pos, .. } => {
                 let Some(connection) = self.connections.get_mut(&addr) else {
@@ -1075,6 +1084,7 @@ mod tests {
                     connections: HashMap::new(),
                     peers: HashMap::new(),
                     deliveries: vec![],
+                    control: Default::default(),
                     displays: Default::default(),
                     displays_sent: None,
                 },
@@ -1176,6 +1186,21 @@ mod tests {
                 test.send(0, 0, message).await;
             }
             assert_eq!(test.requests(), [Request::Remove, Request::Input(key(1))]);
+        });
+    }
+
+    #[test]
+    fn capture_knows_at_once_who_controls_this_device() {
+        run(async {
+            for (message, taken) in [(ENTER, true), (input(1), true), (LEAVE, false)] {
+                let mut test = Test::new().await;
+                test.send(0, 0, message).await;
+                let addr = test.addrs[0];
+                // as of then, so that a slow test does not matter
+                let is_taken = |peer| test.task.control.is_taken(|a| a == peer, test.start);
+                assert_eq!(is_taken(addr), taken, "{message:?}");
+                assert!(!is_taken(test.addrs[1]));
+            }
         });
     }
 

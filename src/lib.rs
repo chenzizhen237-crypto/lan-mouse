@@ -8,6 +8,7 @@ mod close_request;
 mod compatibility;
 pub mod config;
 mod connect;
+mod control;
 mod crypto;
 mod dns;
 mod edges;
