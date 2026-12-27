@@ -9,14 +9,17 @@
 //! fast throw goes as far as a push. Only there, what comes right after the cursor has
 //! arrived does not count.
 //!
+//! A hand which goes along the edge, down into a menu for instance, always drifts a bit
+//! outwards. So what is pushed only counts while the motion is not mostly along the edge.
+//!
 //! This only calculates, it does not depend on a system.
 
 use crate::{Display, Position, gate::Slot};
 
 /// Anywhere on an edge. Only touching it is not enough.
 const EDGE_PUSH: f64 = 12.;
-/// Right after the cursor has crossed, until it was [`AWAY`] from the edge. A hand which
-/// comes to rest moves some points back and forth.
+/// Right after the cursor has crossed or was in a corner, until it was [`AWAY`] from the
+/// edge. A hand which comes to rest moves some points back and forth.
 const RETURN_PUSH: f64 = 60.;
 /// In the corners and at the menu bar: more than a hand usually overshoots.
 const CORNER_PUSH: f64 = 250.;
@@ -31,6 +34,12 @@ const APPROACH: f64 = 240.;
 const APPROACH_ASIDE: f64 = 2.;
 /// The same in a corner and at the menu bar, where a hand also slides along the edge.
 const CORNER_ASIDE: f64 = 1.;
+/// Anywhere, motion which goes less than this outwards for each point along the edge is
+/// not a push, and ends the one before.
+const ALONG: f64 = 0.5;
+/// How much of a push has to remain without that. With both of these at one half, nothing
+/// changes for a push at up to 45 degrees.
+const DIRECT: f64 = 0.5;
 /// Farther from the edge than this, the cursor has left it.
 const AWAY: f64 = 24.;
 /// Two pushes with more time in between do not add up.
@@ -92,10 +101,29 @@ impl Line {
 struct Against {
     line: Line,
     distance: f64,
+    /// the same without what is only drift, see [`ALONG`]
+    direct: f64,
     /// when it was pushed last
     at: u64,
-    /// Since when the cursor is in the corner. Anywhere else the same as `at`.
-    since: u64,
+    /// since when the cursor is in the corner, if it is
+    corner: Option<u64>,
+}
+
+impl Against {
+    /// with this much more of both
+    fn with(self, distance: f64, direct: f64) -> Self {
+        let direct = (self.direct + direct).max(0.);
+        let distance = match direct > 0. {
+            true => (self.distance + distance).max(0.),
+            // it was only drift
+            false => 0.,
+        };
+        Self {
+            distance,
+            direct,
+            ..self
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -103,7 +131,7 @@ pub(crate) struct Push {
     /// `None` if it is not known where the cursor was
     last: Option<(f64, f64)>,
     against: Option<Against>,
-    /// where the cursor may be only because it has just crossed
+    /// where the cursor may be only because it has just crossed, or was in a corner
     fresh: Vec<Line>,
 }
 
@@ -150,8 +178,8 @@ impl Push {
             // a hand is not that steady, so moving back a bit does not undo all of it
             self.against = before.map(|before| {
                 let back = before.line.outwards(&motion).min(0.);
-                let distance = (before.distance + back).max(0.);
-                Against { distance, ..before }
+                let along = last.map_or(0., |last| before.line.along(to) - before.line.along(last));
+                before.with(back, back - ALONG * along.abs())
             });
             return false;
         };
@@ -177,17 +205,30 @@ impl Push {
         } else {
             0.
         };
-        let before = before.filter(|b| (b.line.pos, b.line.at) == (line.pos, line.at));
-        let since = before.filter(|_| corner.inside).map_or(now, |b| b.since);
+        // what was pushed in a corner does not count below it
+        let before = before.filter(|b| {
+            (b.line.pos, b.line.at) == (line.pos, line.at) && (corner.inside || b.corner.is_none())
+        });
+        let since = before.map_or(now, |b| b.corner.unwrap_or(b.at));
         let counts = !corner.inside || now.saturating_sub(since) >= CORNER_REST_MS;
         let beyond = if counts { beyond.max(0.) } else { 0. };
-        let push = before.map_or(0., |b| b.distance) + beyond - aside;
-        self.against = Some(Against {
+        // only of the part of this motion which was at the edge
+        let drift = ALONG * along.abs() * beyond / outwards;
+        let nothing = Against {
             line,
-            distance: push.max(0.),
+            distance: 0.,
+            direct: 0.,
             at: now,
-            since,
-        });
+            corner: None,
+        };
+        let push = before.unwrap_or(nothing);
+        let push = Against {
+            line,
+            at: now,
+            corner: corner.inside.then_some(since),
+            ..push.with(beyond - aside, beyond - drift)
+        };
+        self.against = Some(push);
 
         let mut needed = EDGE_PUSH;
         if self.fresh.contains(&line) {
@@ -195,8 +236,12 @@ impl Push {
         }
         if corner.inside {
             needed = needed.max(CORNER_PUSH);
+            // for when it leaves the corner along the edge
+            if !self.fresh.contains(&line) {
+                self.fresh.push(line);
+            }
         }
-        push >= needed
+        push.distance >= needed && push.direct >= DIRECT * needed
     }
 }
 
@@ -383,6 +428,100 @@ mod tests {
         assert_eq!(hand.moves([(60., -20.); 8]), None);
     }
 
+    /// downwards from the upper corner, and upwards from the lower one
+    const FROM_CORNERS: [(f64, f64); 2] = [(10., 1.), (1070., -1.)];
+
+    /// All along the edge with `speed` for each event. The hand drifts outwards by 1.
+    fn slide(speed: f64, towards: f64) -> Vec<(f64, f64)> {
+        vec![(1., speed * towards); (1000. / speed) as usize]
+    }
+
+    /// the same with a hand which is not steady
+    fn unsteady_slide(speed: f64, towards: f64) -> Vec<(f64, f64)> {
+        let jitter = [
+            (1., 0.),
+            (0., 0.),
+            (2., 1.),
+            (1., -1.),
+            (-1., 1.),
+            (3., 0.),
+            (0., -1.),
+            (2., 0.),
+        ];
+        let jitter = jitter.into_iter().cycle();
+        let slide = jitter.map(|(dx, dy)| (dx, (speed + dy) * towards));
+        slide.take((1000. / speed) as usize).collect()
+    }
+
+    #[test]
+    fn going_along_the_whole_edge_does_not_cross() {
+        for (y, towards) in FROM_CORNERS {
+            for speed in [2., 3., 4., 8., 16., 40.] {
+                let mut hand = Hand::at(1919., y);
+                assert_eq!(hand.moves(slide(speed, towards)), None, "{y} {speed}");
+                assert!((hand.y - y).abs() > 950.);
+            }
+            for speed in [3., 4., 8., 16., 40.] {
+                let mut hand = Hand::at(1919., y);
+                let slide = unsteady_slide(speed, towards);
+                assert_eq!(hand.moves(slide), None, "{y} {speed}");
+            }
+            // clearly outwards from time to time, but not far
+            let mut hand = Hand::at(1919., y);
+            for _ in 0..25 {
+                assert_eq!(hand.moves([(3., 2. * towards); 5]), None, "{y}");
+                assert_eq!(hand.moves([(0., 10. * towards); 3]), None, "{y}");
+            }
+        }
+        // not from a corner: slowly, so that most events do not go outwards
+        for dy in [1., -1.] {
+            let mut hand = Hand::at(1919., 540. - 280. * dy);
+            let slow = [(1., dy), (0., dy), (0., dy), (0., dy)];
+            for _ in 0..140 {
+                assert_eq!(hand.moves(slow), None, "{dy}");
+            }
+            // the drift is not a part of a push after it
+            assert_eq!(hand.moves([(3., 0.); 3]), None);
+            assert_eq!(hand.moves([(3., 0.); 3]), Some(1));
+            // in a bend
+            let mut hand = Hand::at(1919., 540. - 280. * dy);
+            let bend = [2., 2., 2., 2., 2., 2., 2., 0.];
+            for _ in 0..18 {
+                let bend = bend.map(|dx| (dx, if dx > 0. { 3. * dy } else { 10. * dy }));
+                assert_eq!(hand.moves(bend), None, "{dy}");
+            }
+        }
+    }
+
+    #[test]
+    fn push_in_the_corner_does_not_count_outside_of_it() {
+        for (y, towards) in [(44., 1.), (1036., -1.)] {
+            let mut hand = Hand::at(1919., y);
+            // it counts by more than 180, which is not enough there
+            assert_eq!(hand.moves([(3., 0.); 80]), None);
+            assert_eq!(hand.moves(slide(8., towards)), None, "{y}");
+        }
+    }
+
+    #[test]
+    fn push_after_going_along_the_edge_crosses() {
+        for (y, towards) in FROM_CORNERS {
+            for speed in [3., 4., 8., 16., 40.] {
+                for slide in [slide(speed, towards), unsteady_slide(speed, towards)] {
+                    // to the middle
+                    let half = slide.len() / 2;
+                    // within 170ms even if it is slow
+                    for (push, most) in [((25., 0.), 3), ((12., 4.), 6), ((3., 0.), 21)] {
+                        let mut hand = Hand::at(1919., y);
+                        assert_eq!(hand.moves(slide[..half].to_vec()), None);
+                        let crossed = hand.moves(vec![push; most]);
+                        assert!(crossed.is_some(), "{y} {speed} {push:?}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn separate_pushes_do_not_add_up() {
         let mut hand = Hand::at(1919., 5.);
@@ -449,6 +588,8 @@ mod tests {
     fn quick_motion_crosses_at_once() {
         let mut hand = Hand::at(1700., 500.);
         assert_eq!(hand.moves([(150., 10.); 9]), Some(2));
+        let mut hand = Hand::at(1700., 400.);
+        assert_eq!(hand.moves([(150., 150.); 9]), Some(2));
         // also right below the menu bar, and above the lower corner
         for y in [60., 1000.] {
             let mut hand = Hand::at(1700., y);
@@ -466,6 +607,11 @@ mod tests {
     #[test]
     fn slow_motion_crosses_soon() {
         for (dx, dy, events) in [(2., 0., 6), (1., 0., 12), (3., -1., 4), (4., 4., 3)] {
+            let mut hand = Hand::at(1919., 500.);
+            assert_eq!(hand.moves([(dx, dy); 20]), Some(events), "{dx} {dy}");
+        }
+        // also mostly along the edge, but clearly outwards
+        for (dx, dy, events) in [(5., 3., 3), (3., -5., 7), (15., 26., 1)] {
             let mut hand = Hand::at(1919., 500.);
             assert_eq!(hand.moves([(dx, dy); 20]), Some(events), "{dx} {dy}");
         }
