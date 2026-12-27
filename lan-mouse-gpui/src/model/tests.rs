@@ -4,6 +4,7 @@ use Position::*;
 use lan_mouse_ipc::Status as Switch;
 
 const COMMIT: [u8; 8] = *b"abcd1234";
+const LAPTOP: Rect = Rect::new(0, 0, 1500, 1000);
 
 fn fingerprint(pair: &str) -> String {
     [pair; 32].join(":")
@@ -73,6 +74,30 @@ impl Test {
 
     fn state(&mut self, handle: ClientHandle, client: (ClientConfig, ClientState)) {
         self.apply(FrontendEvent::State(handle, client.0, client.1));
+    }
+
+    /// studio at the right and desktop at the left of a laptop, all of known size
+    fn arranged() -> Self {
+        let mut test = Self::new();
+        test.apply(FrontendEvent::Displays(vec![LAPTOP]));
+        for (handle, x, y) in [(0, 1500, 0), (1, -1500, 0)] {
+            let device = &test.model.devices[&handle];
+            let (mut config, mut state) = (device.config.clone(), device.state.clone());
+            config.place = Some(Point { x, y });
+            state.displays = vec![LAPTOP];
+            test.state(handle, (config, state));
+        }
+        test
+    }
+
+    /// `None` if nothing happens
+    fn put(&mut self, handle: ClientHandle, x: i32, y: i32) -> Option<Point> {
+        let landing = self.model.landing(handle, Point { x, y }, 50).unwrap();
+        match requests(self.model.put_device(handle, landing))[..] {
+            [] => None,
+            [Req::UpdatePlace(h, place)] if h == handle => Some(place),
+            ref requests => panic!("{requests:?}"),
+        }
     }
 
     fn attempt(&mut self, fingerprint: &str) -> Vec<Effect> {
@@ -175,6 +200,190 @@ fn checks_do_not_guess() {
     // a connection disproves the failure
     test.state(0, connect(client("studio", "10.0.0.1", Right)));
     assert_eq!(results(&test), [Good; 4]);
+}
+
+#[test]
+fn dropped_devices_touch_and_never_overlap() {
+    let mut test = Test::arranged();
+    // with any offset, unless it is almost aligned
+    assert_eq!(test.put(0, 1700, 300), Some(Point { x: 1500, y: 300 }));
+    assert_eq!(test.put(0, 1700, 30), Some(Point { x: 1500, y: 0 }));
+    // it is there already
+    assert_eq!(test.put(0, 1510, 10), None);
+    for (x, y) in [
+        (-1500, 0),
+        (-1500, 700),
+        (0, 0),
+        (200, -3000),
+        (9000, 9000),
+        (-1400, -900),
+    ] {
+        test.put(0, x, y);
+        let places = test.model.arrangement();
+        assert!(!places[&0].overlaps(&places[&1]), "{places:?}");
+        assert!(!places[&0].overlaps(&LAPTOP), "{places:?}");
+        // the side is what other frontends show
+        let side = test.model.side(&places[&0]);
+        assert_eq!(test.model.devices[&0].config.pos, side);
+    }
+}
+
+#[test]
+fn devices_share_a_side() {
+    let mut test = Test::arranged();
+    assert_eq!(test.put(0, 1500, -600), Some(Point { x: 1500, y: -600 }));
+    // aligned with the lower edge of studio
+    assert_eq!(test.put(1, 1600, 420), Some(Point { x: 1500, y: 400 }));
+    let devices = &test.model.devices;
+    assert_eq!([0, 1].map(|h| devices[&h].config.pos), [Right, Right]);
+}
+
+#[test]
+fn arrow_keys_move_a_device_without_waiting_for_the_service() {
+    let mut test = Test::arranged();
+    for y in [40, 80] {
+        let expected = Req::UpdatePlace(0, Point { x: 1500, y });
+        assert_eq!(requests(test.model.nudge_device(0, Bottom)), [expected]);
+    }
+    // around the corner
+    for _ in 0..40 {
+        test.model.nudge_device(0, Bottom);
+    }
+    let place = test.model.arrangement()[&0];
+    assert_eq!(place.y, 1000);
+    assert_eq!(test.model.devices[&0].config.pos, Bottom);
+    assert_eq!(test.model.nudge_device(9, Bottom), []);
+}
+
+#[test]
+fn late_answers_do_not_move_a_device_back() {
+    let mut test = Test::arranged();
+    let answer = |test: &mut Test, y| {
+        let device = &test.model.devices[&0];
+        let (mut config, state) = (device.config.clone(), device.state.clone());
+        (config.place, config.pos) = (Some(Point { x: 1500, y }), Right);
+        test.state(0, (config, state));
+        test.model.arrangement()[&0].y
+    };
+    test.model.nudge_device(0, Bottom);
+    test.model.nudge_device(0, Bottom);
+    // something else has changed before, then the answer to the first one
+    for y in [0, 40] {
+        assert_eq!(answer(&mut test, y), 80);
+    }
+    let expected = Req::UpdatePlace(0, Point { x: 1500, y: 120 });
+    assert_eq!(requests(test.model.nudge_device(0, Bottom)), [expected]);
+    assert_eq!(answer(&mut test, 80), 120);
+    assert_eq!(answer(&mut test, 120), 120);
+    // from now on, others can move it as well, and the service may know better
+    assert_eq!(answer(&mut test, 300), 300);
+    test.model.nudge_device(0, Bottom);
+    assert_eq!(answer(&mut test, 500), 500);
+    // there is no answer
+    test.model.nudge_device(0, Bottom);
+    let y = |test: &Test| test.model.arrangement()[&0].y;
+    test.model.tick(test.now);
+    assert_eq!(y(&test), 540);
+    test.model.tick(test.now + ANSWER_TIME);
+    assert_eq!(y(&test), 500);
+}
+
+#[test]
+fn device_which_is_off_is_not_in_the_way() {
+    let mut test = Test::arranged();
+    let before = test.model.arrangement()[&1];
+    let (mut config, mut state) = client("off", "10.0.0.7", Left);
+    config.place = Some(Point { x: -1500, y: 10 });
+    state.active = false;
+    // this comes before the other one
+    let device = test.model.devices.remove(&0).unwrap();
+    test.model.devices.insert(2, device);
+    test.apply(FrontendEvent::Created(0, config, state));
+    let places = test.model.arrangement();
+    assert_eq!(places[&1], before);
+    assert!(!places[&0].overlaps(&before));
+}
+
+#[test]
+fn nothing_is_moved_without_the_service() {
+    let mut test = Test::arranged();
+    test.model.service_lost(test.now);
+    assert_eq!(test.put(0, 1500, 300), None);
+    assert_eq!(test.model.nudge_device(0, Top), []);
+    assert_eq!(test.model.arrangement()[&0].y, 0);
+}
+
+#[test]
+fn devices_stay_visible_when_displays_change() {
+    let mut test = Test::arranged();
+    let second = Rect::new(1500, 0, 1920, 1080);
+    // studio is where the new display is now
+    test.apply(FrontendEvent::Displays(vec![LAPTOP, second]));
+    let place = test.model.arrangement()[&0];
+    assert!(!place.overlaps(&second) && !place.overlaps(&LAPTOP));
+    // and returns together with the old arrangement
+    test.apply(FrontendEvent::Displays(vec![LAPTOP]));
+    assert_eq!(
+        test.model.arrangement()[&0].origin(),
+        Point { x: 1500, y: 0 }
+    );
+}
+
+#[test]
+fn any_number_of_devices_is_on_if_the_displays_are_known() {
+    let mut test = Test::arranged();
+    for (handle, pos) in [(2, Right), (3, Top), (4, Bottom)] {
+        let (config, state) = client("x", "10.0.0.7", pos);
+        test.apply(FrontendEvent::Created(handle, config, state));
+    }
+    assert_eq!(
+        test.model.set_active(2, true),
+        [Effect::Request(Req::Activate(2, true))]
+    );
+    test.model.add_device("new", "4242").unwrap();
+    let created = FrontendEvent::Created(5, Default::default(), Default::default());
+    let requests = requests(test.apply(created));
+    let [.., Req::UpdatePlace(5, place), Req::Activate(5, true)] = requests[..] else {
+        panic!("{requests:?}");
+    };
+    let new = Rect::new(place.x, place.y, ASSUMED_SIZE.0, ASSUMED_SIZE.1);
+    let mut others = test.model.arrangement();
+    others.remove(&5);
+    assert!(others.values().all(|other| !other.overlaps(&new)));
+}
+
+#[test]
+fn new_devices_prefer_a_free_side() {
+    let mut test = Test::arranged();
+    test.model.add_device("new", "4242").unwrap();
+    let created = FrontendEvent::Created(2, Default::default(), Default::default());
+    let requests = requests(test.apply(created));
+    // centred above the laptop
+    let place = Point { x: -210, y: -1080 };
+    assert!(
+        requests.contains(&Req::UpdatePlace(2, place)),
+        "{requests:?}"
+    );
+}
+
+#[test]
+fn only_sides_are_used_if_the_displays_are_not_known() {
+    let mut test = Test::new();
+    let left = test.model.arrangement()[&1];
+    let landing = test.model.landing(0, left.origin(), 50).unwrap();
+    assert_eq!(test.model.side(&landing), Left);
+    assert_eq!(
+        requests(test.model.put_device(0, landing)),
+        [
+            Req::UpdatePosition(1, Right),
+            Req::UpdatePosition(0, Left),
+            Req::Activate(0, true)
+        ]
+    );
+    assert_eq!(
+        requests(test.model.nudge_device(0, Top)),
+        [Req::UpdatePosition(0, Top)]
+    );
 }
 
 #[test]

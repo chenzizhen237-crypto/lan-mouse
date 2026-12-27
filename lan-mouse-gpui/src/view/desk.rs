@@ -1,42 +1,72 @@
-//! The cards of all devices, placed like the screens on the desk.
+//! The displays of all devices, as they stand on the desk.
 
-use gpui_kit::{component::*, prelude::FluentBuilder, *};
-use lan_mouse_ipc::{ClientHandle, FrontendRequest, Position};
+use gpui_kit::{
+    component::{tooltip::Tooltip, *},
+    prelude::FluentBuilder,
+    *,
+};
+use lan_mouse_ipc::{
+    ClientHandle, FrontendRequest, Position,
+    layout::{self, Rect},
+};
 
 use super::{MainView, widgets::*};
 use crate::{
-    layout::{CardSize, Desk, GAP, Rect, desk, side_at},
+    layout::{Area, Fit, Room},
     model::{Control, Status},
     release_bind::{common_side, key_caps as caps_of},
-    theme::{BAR_HEIGHT, Colors, DETAILS_WIDTH, RADIUS_M, TextStyles, colors},
+    theme::{BAR_HEIGHT, Colors, DETAILS_WIDTH, RADIUS_S, TextStyles, colors},
 };
 
-/// The device that is being dragged.
-struct Dragged(ClientHandle);
+/// how close to an aligned place a device is aligned, in pixels
+const PULL: f32 = 8.;
 
-/// What follows the cursor while a card is dragged.
-struct DragPreview {
+/// the value of gpui for a device that is being dragged
+struct Dragged;
+
+pub(super) struct Drag {
+    handle: ClientHandle,
+    /// where the cursor holds it, relative to its corner
+    grip: Point<Pixels>,
+    /// Where it lands, `None` next to the arrangement.
+    landing: Option<Rect>,
+}
+
+/// What follows the cursor.
+struct Lifted {
+    area: Area,
     name: SharedString,
 }
 
-impl Render for DragPreview {
+impl Render for Lifted {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = colors(cx);
-        h_flex()
-            .gap_2()
-            .px_3()
-            .h(px(36.))
-            .max_w(px(176.))
-            .rounded(RADIUS_M)
-            .border_2()
-            .border_color(c.accent)
-            .bg(c.raised)
-            .text_color(c.text)
-            .child(icon("monitor", 16., c.text))
-            .child(div().heading().truncate().child(self.name.clone()))
+        let style = CardStyle {
+            background: c.raised,
+            line: c.accent,
+            width: 2.,
+            dashed: false,
+            icon: "monitor",
+            icon_color: c.text,
+            name: c.text,
+            status: c.text_secondary,
+        };
+        let area = Area {
+            x: 0.,
+            y: 0.,
+            ..self.area
+        };
+        // positioned by gpui
+        div()
+            .relative()
+            .w(px(area.width))
+            .h(px(area.height))
+            .opacity(0.9)
+            .child(card("lifted".into(), &area, style, self.name.clone(), None))
     }
 }
 
+#[derive(Clone, Copy)]
 struct CardStyle {
     background: Hsla,
     line: Hsla,
@@ -95,102 +125,106 @@ fn card_style(status: Option<Status>, here: bool, selected: bool, c: &Colors) ->
     }
 }
 
+/// `None` as the status if it is not shown.
 fn card(
     id: ElementId,
-    rect: &Rect,
-    size: CardSize,
+    area: &Area,
     style: CardStyle,
     name: SharedString,
-    status: SharedString,
+    status: Option<SharedString>,
 ) -> Stateful<Div> {
-    let padding = match size {
-        CardSize::Full => 12.,
-        CardSize::Small | CardSize::Flat => 8.,
-        CardSize::Line => 6.,
-    } - style.width;
-    let symbol = icon(style.icon, 20., style.icon_color).flex_none();
-    let name = div()
-        .heading()
-        .text_color(style.name)
-        .truncate()
-        .child(name);
-    let status = div()
-        .caption()
-        .text_color(style.status)
-        .truncate()
-        .child(status);
+    let room = Room::of(area);
+    let padding = match room {
+        Room::Full => 10.,
+        Room::Text => 6.,
+        Room::Name | Room::Icon | Room::Nothing => 3.,
+    };
+    let symbol = |size| icon(style.icon, size, style.icon_color).flex_none();
+    let name = div().w_full().text_color(style.name).truncate().child(name);
+    let status = status.map(|status| {
+        div()
+            .w_full()
+            .caption()
+            .text_color(style.status)
+            .truncate()
+            .child(status)
+    });
+    // The gap makes it possible to tell displays which touch from each other.
     let card = div()
         .id(id)
         .absolute()
-        .left(px(rect.x))
-        .top(px(rect.y))
-        .w(px(rect.width))
-        .h(px(rect.height))
+        .left(px(area.x + 1.))
+        .top(px(area.y + 1.))
+        .w(px((area.width - 2.).max(1.)))
+        .h(px((area.height - 2.).max(1.)))
         .p(px(padding))
-        .rounded(RADIUS_M)
+        .rounded(RADIUS_S)
         .border(px(style.width))
         .border_color(style.line)
         .when(style.dashed, |this| this.border_dashed())
         .bg(style.background)
-        .flex();
-    let stacked = matches!(size, CardSize::Full | CardSize::Small);
-    if stacked {
-        card.flex_col()
+        .overflow_hidden()
+        .flex()
+        .flex_col();
+    match room {
+        Room::Full => card
             .justify_between()
-            .child(symbol)
-            .child(v_flex().w_full().child(name).child(status))
-    } else {
-        card.items_center().gap_2().child(symbol).child(
-            v_flex()
-                .flex_1()
-                .min_w_0()
-                .child(name)
-                .when(size == CardSize::Flat, |this| this.child(status)),
-        )
+            .child(symbol(20.))
+            .child(v_flex().w_full().child(name.heading()).children(status)),
+        Room::Text => card
+            .justify_center()
+            .child(name.body_strong())
+            .children(status),
+        Room::Name => card.justify_center().child(name.caption()),
+        Room::Icon => card.items_center().justify_center().child(symbol(12.)),
+        Room::Nothing => card,
     }
 }
 
-/// Where a card would be put when it is dropped at a side.
-fn slot(desk: &Desk, pos: Position) -> Rect {
-    let mut rect = desk.local;
-    match pos {
-        Position::Left => rect.x -= rect.width + GAP,
-        Position::Right => rect.x += rect.width + GAP,
-        Position::Top => rect.y -= rect.height + GAP,
-        Position::Bottom => rect.y += rect.height + GAP,
-    }
-    rect
-}
-
-fn dots(color: Hsla) -> impl IntoElement {
-    canvas(
-        |_, _, _| {},
-        move |bounds, _, window, _| {
-            let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-            let mut y = 20.;
-            while y < height {
-                let mut x = 20.;
-                while x < width {
-                    let origin = bounds.origin + point(px(x), px(y));
-                    window.paint_quad(fill(Bounds::new(origin, size(px(2.), px(2.))), color));
-                    x += 24.;
-                }
-                y += 24.;
-            }
-        },
-    )
-    .absolute()
-    .size_full()
+/// Several displays which are moved together. The largest one has the name.
+fn card_of_several(
+    id: ElementId,
+    area: &Area,
+    style: CardStyle,
+    parts: &[Area],
+    name: SharedString,
+    status: SharedString,
+) -> Stateful<Div> {
+    let size = |i: &usize| parts[*i].width * parts[*i].height;
+    let largest = (0..parts.len()).max_by(|a, b| size(a).total_cmp(&size(b)));
+    let cards = parts.iter().enumerate().map(|(i, part)| {
+        let id = ElementId::NamedInteger("part".into(), i as u64);
+        match Some(i) == largest {
+            true => card(id, part, style, name.clone(), Some(status.clone())),
+            false => card(id, part, style, "".into(), None),
+        }
+    });
+    div()
+        .id(id)
+        .absolute()
+        .left(px(area.x))
+        .top(px(area.y))
+        .w(px(area.width))
+        .h(px(area.height))
+        .rounded(RADIUS_S)
+        .bg(style.line.opacity(0.1))
+        .children(cards)
 }
 
 impl MainView {
+    pub(super) fn cancel_drag(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.drag.take().is_some() && cx.stop_active_drag(window) {
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
     pub(super) fn render_desk(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let c = colors(cx);
-        let controller = self.controller.clone();
         let available = self.desk_size.get().unwrap_or_else(|| {
             // not measured yet
             let window = window.viewport_size();
@@ -199,101 +233,72 @@ impl MainView {
                 window.height - BAR_HEIGHT * 2. - px(2.),
             )
         });
-        let (lang, local, devices) = {
-            let this = controller.read(cx);
-            let devices: Vec<_> = this
-                .model
-                .devices
-                .iter()
-                .map(|(&handle, device)| (handle, device.config.pos))
-                .collect();
-            (this.lang, this.model.local_name.clone(), devices)
-        };
-        let positions: Vec<_> = devices.iter().map(|(_, pos)| *pos).collect();
-        let desk = desk(
+        if !cx.has_active_drag() {
+            self.drag = None;
+        }
+        let this = self.controller.read(cx);
+        let (lang, model) = (this.lang, &this.model);
+        let (screens, places) = (model.screens(), model.arrangement());
+        let devices: Vec<_> = places.values().copied().collect();
+        let fit = Fit::new(
             f32::from(available.width),
             f32::from(available.height),
-            &positions,
+            &screens,
+            &devices,
         );
 
-        let here = controller.read(cx).model.local_has_input();
-        let local_status = match (here, desk.card) {
-            (true, CardSize::Full) => lang.local_here(),
-            (true, _) => lang.here(),
-            (false, _) => lang.local(),
-        };
-        let local_label = lang.card_label(&local, None, local_status);
-        let mut cards = vec![
-            card(
-                "local".into(),
-                &desk.local,
-                desk.card,
-                card_style(None, here, false, &c),
-                local.into(),
-                local_status.into(),
-            )
-            .role(Role::Group)
-            .aria_label(local_label)
-            .into_any_element(),
-        ];
-        for ((handle, _), rect) in devices.iter().zip(&desk.devices) {
-            cards.push(self.device_card(*handle, rect, desk.card, window, cx));
+        let here = model.local_has_input();
+        let local = SharedString::from(model.local_name.clone());
+        let main = main_display(&screens);
+        let mut cards = vec![];
+        for (i, screen) in screens.iter().enumerate() {
+            let area = fit.area(screen);
+            let id = ElementId::NamedInteger("local".into(), i as u64);
+            let mut style = card_style(None, here, false, &c);
+            if i != main {
+                style.icon = "monitor";
+                let area = card(id, &area, style, "".into(), None);
+                let area = area.role(Role::Group).aria_label(lang.other_display());
+                cards.push(area.into_any_element());
+                continue;
+            }
+            let status = match (here, Room::of(&area)) {
+                (true, Room::Full) => lang.local_here(),
+                (true, _) => lang.here(),
+                (false, _) => lang.local(),
+            };
+            let label = SharedString::from(lang.card_label(&local, None, status));
+            cards.push(
+                card(id, &area, style, local.clone(), Some(status.into()))
+                    .role(Role::Group)
+                    .aria_label(label.clone())
+                    .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+                    .into_any_element(),
+            );
+        }
+        for (&handle, place) in &places {
+            cards.push(self.device_card(handle, place, &fit, window, cx));
         }
 
-        if !cx.has_active_drag() {
-            self.drop_side = None;
-        }
-        let target = self.drop_side.map(|pos| {
-            let rect = slot(&desk, pos);
+        let landing = self.drag.as_ref().and_then(|drag| drag.landing);
+        let landing = landing.map(|landing| {
+            let area = fit.area(&landing);
             div()
+                .id("landing")
                 .absolute()
-                .left(px(rect.x - 3.))
-                .top(px(rect.y - 3.))
-                .w(px(rect.width + 6.))
-                .h(px(rect.height + 6.))
-                .rounded(RADIUS_M)
+                .left(px(area.x + 1.))
+                .top(px(area.y + 1.))
+                .w(px(area.width - 2.))
+                .h(px(area.height - 2.))
+                .rounded(RADIUS_S)
                 .border_2()
                 .border_dashed()
                 .border_color(c.accent)
+                .bg(c.accent_soft)
+                .test_support()
         });
 
         let (measured, view) = (self.desk_size.clone(), cx.entity().downgrade());
-        let bounds = self.desk_bounds.clone();
-        let local_rect = desk.local;
-        let inner = div()
-            .id("cards")
-            .relative()
-            .w_full()
-            .h(px(desk.height))
-            .role(Role::Group)
-            .aria_label(lang.desk())
-            .child(dots(c.dot))
-            .child(
-                canvas(move |b, _, _| bounds.set(b), |_, _, _, _| {})
-                    .absolute()
-                    .size_full(),
-            )
-            .children(cards)
-            .children(target)
-            .on_drag_move::<Dragged>(cx.listener(
-                move |this, event: &DragMoveEvent<Dragged>, _, cx| {
-                    let position = event.event.position;
-                    let side = event.bounds.contains(&position).then(|| {
-                        let at = position - event.bounds.origin;
-                        side_at(&local_rect, f32::from(at.x), f32::from(at.y))
-                    });
-                    if this.drop_side != side {
-                        this.drop_side = side;
-                        cx.notify();
-                    }
-                },
-            ))
-            .on_drop::<Dragged>(cx.listener(move |this, dragged: &Dragged, window, cx| {
-                let at = window.mouse_position() - this.desk_bounds.get().origin;
-                let pos = side_at(&local_rect, f32::from(at.x), f32::from(at.y));
-                this.drop_side = None;
-                this.act(cx, |model| model.move_device(dragged.0, pos));
-            }));
         div()
             .id("desk")
             .relative()
@@ -301,7 +306,9 @@ impl MainView {
             .min_h_0()
             .w_full()
             .bg(c.desk)
-            .overflow_y_scroll()
+            .overflow_hidden()
+            .role(Role::Group)
+            .aria_label(lang.desk())
             .child(
                 canvas(
                     move |b, window, _| {
@@ -316,45 +323,85 @@ impl MainView {
                 .absolute()
                 .size_full(),
             )
-            .child(inner)
+            .children(landing)
+            .children(cards)
+            .on_drag_move::<Dragged>(cx.listener(
+                move |this, event: &DragMoveEvent<Dragged>, _, cx| {
+                    let Some(drag) = &mut this.drag else {
+                        return;
+                    };
+                    let position = event.event.position;
+                    let model = &this.controller.read(cx).model;
+                    let landing = event.bounds.contains(&position).then(|| {
+                        let corner = position - drag.grip - event.bounds.origin;
+                        let wish = fit.point(f32::from(corner.x), f32::from(corner.y));
+                        model.landing(drag.handle, wish, fit.length(PULL))
+                    });
+                    let landing = landing.flatten();
+                    if drag.landing != landing {
+                        drag.landing = landing;
+                        cx.notify();
+                    }
+                },
+            ))
+            .on_drop::<Dragged>(cx.listener(|this, _: &Dragged, _, cx| {
+                let Some(drag) = this.drag.take() else {
+                    return;
+                };
+                if let Some(landing) = drag.landing {
+                    this.act(cx, |model| {
+                        model.select(drag.handle);
+                        model.put_device(drag.handle, landing)
+                    });
+                }
+            }))
     }
 
     fn device_card(
         &self,
         handle: ClientHandle,
-        rect: &Rect,
-        size: CardSize,
+        place: &Rect,
+        fit: &Fit,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let c = colors(cx);
         let this = self.controller.read(cx);
-        let (lang, model) = (this.lang, &this.model);
+        let (lang, model, online) = (this.lang, &this.model, this.online());
         let status = model.status(handle);
         let selected = model.selected() == Some(handle);
         let name = SharedString::from(model.name(handle));
-        let pos = model.devices[&handle].config.pos;
         let text = lang.status(status);
-        let label = lang.card_label(&name, Some(pos), text);
+        let label = SharedString::from(lang.card_label(&name, Some(model.side(place)), text));
         let id = ElementId::NamedInteger("device".into(), handle);
-        let preview = name.clone();
+        let area = fit.area(place);
         let mut style = card_style(Some(status), status == Status::Here, selected, &c);
         if status.is_error() {
             style.width = if selected { 2. } else { 1. };
         }
-        let card = card(id.clone(), rect, size, style, name, text.into())
+        let parts = display_parts(&model.devices[&handle].state.displays, place, fit);
+        let moving = self.drag.as_ref().is_some_and(|drag| drag.handle == handle);
+        let lifted = name.clone();
+        let tooltip = label.clone();
+        let view = cx.entity().downgrade();
+        let card = match parts.is_empty() {
+            true => card(id.clone(), &area, style, name, Some(text.into())),
+            false => card_of_several(id.clone(), &area, style, &parts, name, text.into()),
+        };
+        let card = card
+            .when(moving, |this| this.opacity(0.4))
             .role(Role::Button)
             .aria_label(label)
             .aria_description(lang.card_hint())
             .aria_selected(selected)
-            .cursor_pointer()
+            .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.controller
                     .update(cx, |this, cx| this.select(handle, cx));
             }))
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, _, cx| {
-                let pos = match event.keystroke.key.as_str() {
-                    _ if !event.keystroke.modifiers.alt => return,
+                let to = match event.keystroke.key.as_str() {
+                    _ if event.keystroke.modifiers.modified() => return,
                     "left" => Position::Left,
                     "right" => Position::Right,
                     "up" => Position::Top,
@@ -364,17 +411,28 @@ impl MainView {
                 cx.stop_propagation();
                 this.act(cx, |model| {
                     model.select(handle);
-                    model.move_device(handle, pos)
+                    model.nudge_device(handle, to)
                 });
             }))
-            .on_drag(Dragged(handle), move |_, _, _, cx| {
-                let name = preview.clone();
-                cx.new(|_| DragPreview { name })
+            .when(online, |this| {
+                this.cursor_grab().on_drag(Dragged, move |_, grip, _, cx| {
+                    let _ = view.update(cx, |this, cx| {
+                        this.drag = Some(Drag {
+                            handle,
+                            // the card is a bit smaller than its area
+                            grip: grip + point(px(1.), px(1.)),
+                            landing: None,
+                        });
+                        cx.notify();
+                    });
+                    let name = lifted.clone();
+                    cx.new(|_| Lifted { area, name })
+                })
             });
         focusable(card, id, window, cx)
     }
 
-    /// The line below the cards: how to take the input back.
+    /// The line below the displays: how to take the input back.
     pub(super) fn render_hint(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let c = colors(cx);
         let this = self.controller.read(cx);
@@ -424,4 +482,33 @@ impl MainView {
         )
         .child(keys)
     }
+}
+
+/// The one which gets the name: that with the menu bar is at the origin.
+fn main_display(screens: &[Rect]) -> usize {
+    let main = screens.iter().position(|s| (s.x, s.y) == (0, 0));
+    main.unwrap_or(0)
+}
+
+/// The displays of a device relative to all of them together, if there are several.
+fn display_parts(displays: &[Rect], place: &Rect, fit: &Fit) -> Vec<Area> {
+    let Some(bounds) = layout::bounds(displays).filter(|_| displays.len() > 1) else {
+        return vec![];
+    };
+    let whole = fit.area(place);
+    // there may be less space than they need
+    let x = |x: i32| (x - bounds.x) * place.width / bounds.width;
+    let y = |y: i32| (y - bounds.y) * place.height / bounds.height;
+    let part = |display: &Rect| {
+        let (left, top) = (x(display.x), y(display.y));
+        let width = x(display.x + display.width) - left;
+        let height = y(display.y + display.height) - top;
+        let area = fit.area(&Rect::new(place.x + left, place.y + top, width, height));
+        Area {
+            x: area.x - whole.x,
+            y: area.y - whole.y,
+            ..area
+        }
+    };
+    displays.iter().map(part).collect()
 }

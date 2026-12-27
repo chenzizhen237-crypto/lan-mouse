@@ -14,6 +14,7 @@ use gpui_kit::*;
 use lan_mouse_ipc::{
     ClientConfig, ClientHandle, ClientState, DEFAULT_PORT, DEFAULT_RELEASE_BIND, FrontendEvent,
     FrontendRequest, Position, Status,
+    layout::{self, Block, Point, Rect},
 };
 
 use crate::{
@@ -86,9 +87,42 @@ pub fn run(args: Args) {
                 prepare(&args.screen, &mut this.model);
                 cx.notify();
             });
+            if args.screen == "drag" {
+                hold_studio(cx).await;
+            }
         })
         .detach();
     });
+}
+
+/// Holds a device in the air. These events only exist in this window, the cursor of the
+/// user stays where it is.
+async fn hold_studio(cx: &mut AsyncApp) {
+    let position = |step: f32| point(px(440. - 35. * step), px(290. - 28. * step));
+    for step in 0..=4 {
+        // there has to be a frame with what was changed by the last one
+        let shown = Duration::from_millis(250);
+        cx.background_executor().timer(shown).await;
+        let position = position(step as f32);
+        let event = match step {
+            0 => PlatformInput::MouseDown(MouseDownEvent {
+                button: MouseButton::Left,
+                position,
+                click_count: 1,
+                ..Default::default()
+            }),
+            _ => PlatformInput::MouseMove(MouseMoveEvent {
+                position,
+                pressed_button: Some(MouseButton::Left),
+                ..Default::default()
+            }),
+        };
+        cx.update(|cx| {
+            if let Some(window) = cx.windows().first() {
+                let _ = window.update(cx, |_, window, cx| window.dispatch_event(event, cx));
+            }
+        });
+    }
 }
 
 /// Puts the model into the state of a screen. This includes facts that the
@@ -174,6 +208,8 @@ struct Fake {
     trusted: std::collections::HashMap<String, String>,
     active: Option<ClientHandle>,
     capture: Status,
+    /// those of this device
+    displays: Vec<Rect>,
 }
 
 fn service(screen: &str) -> async_channel::Receiver<LinkEvent> {
@@ -239,6 +275,34 @@ impl Fake {
             clients.insert(0, desktop);
             clients.insert(STUDIO_HANDLE, studio);
         }
+        let place = |client: Option<&mut (ClientConfig, ClientState)>, x, y, displays: &[Rect]| {
+            if let Some((config, state)) = client {
+                config.place = Some(Point { x, y });
+                state.displays = displays.to_vec();
+                state.room = layout::bounds(displays).map(|all| all.size());
+            }
+        };
+        const LAPTOP: Rect = Rect::new(0, 0, 1512, 982);
+        const DESK: Rect = Rect::new(0, 0, 2560, 1440);
+        let mut displays = vec![LAPTOP];
+        match screen {
+            // two displays here, and studio in the corner between them
+            "displays" => {
+                displays.push(Rect::new(-400, -1440, 2560, 1440));
+                let pair = [DESK, Rect::new(2560, 200, 1080, 1920)];
+                place(clients.get_mut(&STUDIO_HANDLE), 1512, 0, &pair);
+                place(clients.get_mut(&0), -1920, -300, &[]);
+            }
+            // both at the same side
+            "side" => {
+                place(clients.get_mut(&STUDIO_HANDLE), 1512, -900, &[DESK]);
+                let desktop = clients.get_mut(&0);
+                place(desktop, 1512, 540, &[Rect::new(0, 0, 1920, 1080)]);
+            }
+            // an older service, or a system on which they are not known
+            "unknown" => displays.clear(),
+            _ => place(clients.get_mut(&STUDIO_HANDLE), 1512, -300, &[DESK]),
+        }
         if screen == "many" {
             for i in 0..12 {
                 let pos = match i {
@@ -259,6 +323,7 @@ impl Fake {
             } else {
                 Status::Enabled
             },
+            displays,
         }
     }
 
@@ -278,8 +343,27 @@ impl Fake {
             FrontendEvent::PublicKeyFingerprint(OWN.into()),
             FrontendEvent::AuthorizedUpdated(self.trusted.clone()),
             FrontendEvent::ActiveClient(self.active),
+            FrontendEvent::Displays(self.displays.clone()),
+            // the last one: then everything is known
             FrontendEvent::ReleaseBind(DEFAULT_RELEASE_BIND.to_vec()),
         ]
+    }
+
+    /// Puts a device at the nearest place that is free, like the service.
+    fn place(&mut self, handle: ClientHandle, wish: Point) -> Vec<FrontendEvent> {
+        let blocks = self.clients.values().map(|(c, s)| Block::of(c, s));
+        let mut blocks: Vec<_> = blocks.collect();
+        let i = self.clients.keys().position(|&h| h == handle);
+        let put = i.and_then(|i| layout::put(&self.displays, &mut blocks, i, wish));
+        if put.is_none() {
+            return vec![FrontendEvent::NoSuchClient(handle)];
+        }
+        for ((config, state), block) in self.clients.values_mut().zip(&blocks) {
+            state.room = Some(block.room);
+            config.place = block.place;
+            config.pos = block.side;
+        }
+        vec![FrontendEvent::Enumerate(self.clients())]
     }
 
     fn update(
@@ -296,8 +380,11 @@ impl Fake {
         }
     }
 
-    /// Only one device can be on at each side.
+    /// Only one device can be on at each side, if there are only sides.
     fn switch_off_others(&mut self, handle: ClientHandle) -> Vec<FrontendEvent> {
+        if !self.displays.is_empty() {
+            return vec![];
+        }
         let pos = match self.clients.get(&handle) {
             Some((config, state)) if state.active => config.pos,
             _ => return vec![],
@@ -341,6 +428,7 @@ impl Fake {
                 events.extend(self.switch_off_others(handle));
                 events
             }
+            UpdatePlace(handle, place) => self.place(handle, place),
             UpdateFixIps(handle, ips) => self.update(handle, |config, state| {
                 state.ips = ips.iter().copied().collect();
                 config.fix_ips = ips;

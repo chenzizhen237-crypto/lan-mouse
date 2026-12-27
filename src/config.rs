@@ -2,7 +2,7 @@ use crate::capture_test::TestCaptureArgs;
 use crate::emulation_test::TestEmulationArgs;
 use clap::{Parser, Subcommand, ValueEnum};
 use notify::event::ModifyKind;
-use notify::{EventKind, RecommendedWatcher, Watcher};
+use notify::{Event, EventKind, RecommendedWatcher, Watcher};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::env::{self, VarError};
@@ -11,13 +11,22 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+    mpsc,
+};
+use std::thread::{self, JoinHandle};
 use std::{collections::HashSet, io};
 use thiserror::Error;
 use toml;
 use toml_edit::{self, DocumentMut};
 
 use lan_mouse_cli::CliArgs;
-use lan_mouse_ipc::{DEFAULT_PORT, Position};
+use lan_mouse_ipc::{
+    DEFAULT_PORT, Position,
+    layout::{Point, Rect, valid_displays, valid_point, valid_size},
+};
 
 use input_event::scancode::{
     self,
@@ -81,6 +90,13 @@ struct TomlClient {
     activate_on_startup: Option<bool>,
     enter_hook: Option<String>,
     leave_hook: Option<String>,
+    /// see [`lan_mouse_ipc::ClientConfig::place`]; versions which do not know it use
+    /// `position`
+    place: Option<Point>,
+    /// The displays of the client when it was last connected
+    displays: Option<Vec<Rect>>,
+    /// width and height, see [`lan_mouse_ipc::ClientState::room`]
+    room: Option<(i32, i32)>,
 }
 
 impl ConfigToml {
@@ -270,8 +286,136 @@ pub struct Config {
     config_toml: Option<ConfigToml>,
     /// filesystem watcher
     watcher: notify::RecommendedWatcher,
-    /// channel for filesystem events
-    watch_rx: tokio::sync::mpsc::Receiver<Result<notify::Event, notify::Error>>,
+    /// says that the config file may have changed
+    watch_rx: tokio::sync::mpsc::Receiver<()>,
+    writer: Option<Writer>,
+}
+
+/// Writes the config on a thread of its own, because that may take a while and input
+/// must not wait for it. Dropping it waits until everything is written.
+#[derive(Debug)]
+struct Writer {
+    tx: Option<mpsc::Sender<String>>,
+    /// how many are not written yet
+    pending: Arc<AtomicUsize>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Writer {
+    fn new(path: PathBuf) -> Self {
+        let (tx, rx) = mpsc::channel::<String>();
+        let pending = Arc::new(AtomicUsize::new(0));
+        let left = pending.clone();
+        let thread = thread::spawn(move || {
+            while let Ok(mut content) = rx.recv() {
+                let mut count = 1;
+                // only the last one matters
+                for newer in rx.try_iter() {
+                    content = newer;
+                    count += 1;
+                }
+                if let Err(e) = replace(&path, &content) {
+                    log::warn!("failed to write config: {e}");
+                }
+                left.fetch_sub(count, Ordering::SeqCst);
+            }
+        });
+        Self {
+            tx: Some(tx),
+            pending,
+            thread: Some(thread),
+        }
+    }
+
+    fn write(&self, content: String) {
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        // the thread only ends when this is dropped
+        let _ = self.tx.as_ref().map(|tx| tx.send(content));
+    }
+
+    fn is_busy(&self) -> bool {
+        self.pending.load(Ordering::SeqCst) > 0
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.tx.take();
+        if self.thread.take().is_some_and(|t| t.join().is_err()) {
+            log::error!("failed to write config: the thread panicked");
+        }
+    }
+}
+
+/// Keeps a config which cannot be loaded, because of a typo for instance, before it is
+/// replaced. Older backups stay.
+fn back_up_unreadable(path: &Path) -> io::Result<()> {
+    match ConfigToml::new(path) {
+        Ok(_) => return Ok(()),
+        Err(ConfigError::Io(e)) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => {}
+    }
+    let content = fs::read(path)?;
+    let permissions = fs::metadata(path)?.permissions();
+    let mut n = 1;
+    loop {
+        let mut backup = path.as_os_str().to_owned();
+        backup.push(format!(".bak{n}"));
+        match File::options().write(true).create_new(true).open(&backup) {
+            Ok(mut file) => {
+                let written = file
+                    .set_permissions(permissions)
+                    .and_then(|()| file.write_all(&content))
+                    .and_then(|()| file.sync_all());
+                match written {
+                    Ok(()) => log::warn!("the config could not be read, it is now {backup:?}"),
+                    Err(_) => drop(fs::remove_file(&backup)),
+                }
+                return written;
+            }
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
+            Err(_) if fs::read(&backup).is_ok_and(|old| old == content) => return Ok(()),
+            Err(_) => n += 1,
+        }
+    }
+}
+
+/// Replaces the file at once, so that a crash leaves either the old or the new one.
+fn replace(path: &Path, content: &str) -> io::Result<()> {
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    // a link stays one
+    let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut new = path.clone().into_os_string();
+    new.push(".new");
+    let written = (|| {
+        let mut file = File::create(&new)?;
+        if let Ok(old) = fs::metadata(&path) {
+            file.set_permissions(old.permissions())?;
+        }
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        back_up_unreadable(&path)?;
+        fs::rename(&new, &path)
+    })();
+    if written.is_err() {
+        let _ = fs::remove_file(&new);
+    }
+    written
+}
+
+/// Whether the file at `path` may have another content after this. Many editors replace
+/// it by renaming another one, and Windows does not tell what was modified.
+fn may_change(event: &Event, path: &Path) -> bool {
+    let kind = matches!(
+        event.kind,
+        EventKind::Create(_)
+            | EventKind::Modify(ModifyKind::Any | ModifyKind::Data(_) | ModifyKind::Name(_))
+            | EventKind::Remove(_)
+    );
+    event.need_rescan() || kind && event.paths.iter().any(|p| p == path)
 }
 
 pub struct ConfigClient {
@@ -282,6 +426,10 @@ pub struct ConfigClient {
     pub active: bool,
     pub enter_hook: Option<String>,
     pub leave_hook: Option<String>,
+    pub place: Option<Point>,
+    /// empty if they are not known
+    pub displays: Vec<Rect>,
+    pub room: Option<(i32, i32)>,
 }
 
 impl From<TomlClient> for ConfigClient {
@@ -301,6 +449,12 @@ impl From<TomlClient> for ConfigClient {
             active,
             enter_hook,
             leave_hook,
+            place: toml.place.filter(|&place| valid_point(place)),
+            displays: toml
+                .displays
+                .filter(|displays| valid_displays(displays))
+                .unwrap_or_default(),
+            room: toml.room.filter(|&room| valid_size(room)),
         }
     }
 }
@@ -330,6 +484,9 @@ impl From<ConfigClient> for TomlClient {
             activate_on_startup,
             enter_hook,
             leave_hook,
+            place: client.place,
+            displays: Some(client.displays).filter(|displays| !displays.is_empty()),
+            room: client.room,
         }
     }
 }
@@ -405,10 +562,17 @@ impl Config {
             .or(config_toml.as_ref().and_then(|c| c.cert_path.clone()))
             .unwrap_or(default_path()?.join(CERT_FILE_NAME));
 
-        let (tx, watch_rx) = tokio::sync::mpsc::channel(16);
+        // One is enough, because the file is read after it was taken out. This must never
+        // block: most commands do not listen, and the watcher could not be stopped then.
+        let (tx, watch_rx) = tokio::sync::mpsc::channel(1);
+        let path = config_path.clone();
         let watcher = RecommendedWatcher::new(
-            move |res| {
-                let _ = tx.blocking_send(res);
+            move |event| match event {
+                Ok(event) if may_change(&event, &path) => {
+                    let _ = tx.try_send(());
+                }
+                Ok(_) => {}
+                Err(e) => log::warn!("failed to watch the config: {e}"),
             },
             notify::Config::default(),
         )?;
@@ -420,6 +584,7 @@ impl Config {
             config_toml,
             watcher,
             watch_rx,
+            writer: None,
         };
         config.watch()?;
         Ok(config)
@@ -431,25 +596,19 @@ impl Config {
         Ok(())
     }
 
-    fn unwatch(&mut self) -> Result<(), notify::Error> {
-        self.watcher.unwatch(&self.config_dir)?;
-        Ok(())
-    }
-
-    pub async fn changed(&mut self) -> Result<(), notify::Error> {
+    /// Waits until somebody else has changed the config file, and loads it.
+    pub async fn changed(&mut self) {
         loop {
-            let event = self.watch_rx.recv().await.expect("channel closed");
-            let event = event.expect("filesystem event");
-            if event.paths.contains(&self.config_path)
-                && matches!(
-                    event.kind,
-                    EventKind::Create(_)
-                        | EventKind::Modify(ModifyKind::Data(_))
-                        | EventKind::Remove(_)
-                )
-                && self.read_from_disk()?
-            {
-                return Ok(());
+            self.watch_rx.recv().await.expect("channel closed");
+            // it is about to be replaced by what we already know
+            if self.writer.as_ref().is_some_and(Writer::is_busy) {
+                continue;
+            }
+            match self.read_from_disk() {
+                Ok(true) => return,
+                Ok(false) => {}
+                // it may be missing for a moment while an editor replaces it
+                Err(e) => log::warn!("{:?}: {e}", self.config_path),
             }
         }
     }
@@ -598,7 +757,8 @@ impl Config {
         Ok(changed)
     }
 
-    pub fn write_back(&mut self) -> Result<(), io::Error> {
+    /// Save this in the background, see [`Self::flush`].
+    pub fn write_back(&mut self) {
         log::info!("writing config to {:?}", self.config_path);
         /* the new config */
         let new_config = self.config_toml.clone().unwrap_or_default();
@@ -613,26 +773,21 @@ impl Config {
          * For now we just override the config file.
          */
 
-        let _ = self.unwatch();
-        /* write new config to file */
-        if let Some(p) = self.config_path().parent() {
-            fs::create_dir_all(p)?;
-        }
-        {
-            let mut f = File::create(self.config_path())?;
-            f.write_all(new_config.as_bytes())?;
-            f.sync_all()?;
-        }
+        let path = &self.config_path;
+        let writer = self.writer.get_or_insert_with(|| Writer::new(path.clone()));
+        writer.write(new_config);
+    }
 
-        let _ = self.watch();
-
-        Ok(())
+    /// Wait until everything is saved.
+    pub fn flush(&mut self) {
+        self.writer = None;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn frontends_know_the_default_release_bind() {
@@ -665,7 +820,8 @@ mod tests {
             config.clear_clients();
             // the service sets all clients before it saves
             config.set_clients(vec![]);
-            config.write_back().unwrap();
+            config.write_back();
+            config.flush();
             assert!(open().clients().is_empty());
         });
     }
@@ -675,10 +831,280 @@ mod tests {
         with_config("keep", ONE_CLIENT, |open| {
             let mut config = open();
             config.set_clients(vec![]);
-            config.write_back().unwrap();
+            config.write_back();
+            config.flush();
             let clients = open().clients();
             assert_eq!(clients.len(), 1);
             assert_eq!(clients[0].hostname.as_deref(), Some("studio"));
+        });
+    }
+
+    #[test]
+    fn place_of_a_client_is_kept() {
+        let place = Point { x: 1512, y: -240 };
+        let displays = vec![
+            Rect::new(0, 0, 2560, 1440),
+            Rect::new(-1080, -200, 1080, 1920),
+        ];
+        with_config("place", ONE_CLIENT, |open| {
+            let mut config = open();
+            let mut clients = config.clients();
+            // as written by an older version
+            assert_eq!(clients[0].place, None);
+            assert!(clients[0].displays.is_empty());
+            clients[0].place = Some(place);
+            clients[0].displays = displays.clone();
+            clients[0].room = Some((4000, 2000));
+            config.set_clients(clients);
+            config.write_back();
+            config.flush();
+            let clients = open().clients();
+            assert_eq!(clients[0].place, Some(place));
+            assert_eq!(clients[0].displays, displays);
+            assert_eq!(clients[0].room, Some((4000, 2000)));
+            // which is no reason to load it again
+            assert!(!config.read_from_disk().unwrap());
+            // which is all that older versions look at
+            assert_eq!(clients[0].pos, Position::Right);
+            assert_eq!(clients[0].hostname.as_deref(), Some("studio"));
+        });
+    }
+
+    #[test]
+    fn nothing_is_added_for_a_client_without_a_place() {
+        with_config("no-place", ONE_CLIENT, |open| {
+            let mut config = open();
+            let clients = config.clients();
+            config.set_clients(clients);
+            config.write_back();
+            config.flush();
+            let content = fs::read_to_string(config.config_path()).unwrap();
+            assert!(content.contains("studio"));
+            assert!(!content.contains("place") && !content.contains("displays"));
+            assert!(!content.contains("room"));
+        });
+    }
+
+    #[test]
+    fn absurd_places_are_ignored() {
+        let content = format!(
+            "{ONE_CLIENT}place = {{ x = 2000000000, y = 0 }}\n\
+             displays = [{{ x = 0, y = 0, width = 0, height = -1 }}]\n\
+             room = [0, 40000]\n"
+        );
+        with_config("absurd", &content, |open| {
+            let clients = open().clients();
+            assert_eq!(clients.len(), 1);
+            assert_eq!(clients[0].place, None);
+            assert!(clients[0].displays.is_empty());
+            assert_eq!(clients[0].room, None);
+        });
+    }
+
+    #[test]
+    fn saving_replaces_the_file_at_once() {
+        with_config("replace", ONE_CLIENT, |open| {
+            let mut config = open();
+            let path = config.config_path().to_owned();
+            // whoever has opened the old one still sees all of it
+            let mut old = File::open(&path).unwrap();
+            for port in 5000..5100 {
+                config.set_port(port);
+                config.write_back();
+            }
+            config.flush();
+            let mut content = String::new();
+            io::Read::read_to_string(&mut old, &mut content).unwrap();
+            assert_eq!(content, ONE_CLIENT);
+            // the last one counts, and nothing else is left
+            assert_eq!(open().port(), 5099);
+            let files = fs::read_dir(path.parent().unwrap()).unwrap();
+            assert_eq!(files.count(), 1);
+        });
+    }
+
+    /// fails instead of hanging
+    fn within(time: Duration, test: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = mpsc::channel();
+        let test = thread::spawn(move || {
+            test();
+            let _ = tx.send(());
+        });
+        match rx.recv_timeout(time) {
+            Err(mpsc::RecvTimeoutError::Timeout) => panic!("not done after {time:?}"),
+            _ => test.join().unwrap(),
+        }
+    }
+
+    #[test]
+    fn closing_the_config_never_hangs() {
+        within(Duration::from_secs(60), || {
+            with_config("close", ONE_CLIENT, |open| {
+                for _ in 0..200 {
+                    drop(open());
+                }
+                // not even if nobody has listened to any changes
+                let config = open();
+                for i in 0..100 {
+                    let port = format!("port = {}\n", 5000 + i);
+                    fs::write(config.config_path(), port).unwrap();
+                    thread::sleep(Duration::from_millis(5));
+                }
+            });
+        });
+    }
+
+    /// whether a change by somebody else is noticed in time
+    async fn is_changed(config: &mut Config, time: Duration) -> bool {
+        tokio::time::timeout(time, config.changed()).await.is_ok()
+    }
+
+    /// loads changes until this one is there
+    async fn wait_for_port(config: &mut Config, port: u16) {
+        while config.port() != port {
+            let changed = is_changed(config, Duration::from_secs(20)).await;
+            assert!(changed, "port {port} was not loaded");
+        }
+    }
+
+    #[test]
+    fn config_edited_by_hand_is_loaded() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        with_config("reload", ONE_CLIENT, |open| {
+            runtime.block_on(async {
+                let mut config = open();
+                let path = config.config_path().to_owned();
+                let quiet = Duration::from_secs(2);
+                let edit = |port| fs::write(&path, format!("port = {port}\n")).unwrap();
+                let rename = |port| {
+                    let new = path.with_file_name("edited.toml");
+                    fs::write(&new, format!("port = {port}\n")).unwrap();
+                    fs::rename(&new, &path).unwrap();
+                };
+                edit(5001);
+                wait_for_port(&mut config, 5001).await;
+                rename(5002);
+                wait_for_port(&mut config, 5002).await;
+                // what was saved here is not loaded again
+                config.set_port(5003);
+                config.write_back();
+                assert!(!is_changed(&mut config, quiet).await);
+                config.flush();
+                assert!(!is_changed(&mut config, quiet).await);
+                assert_eq!(config.port(), 5003);
+                // and the new file is still watched
+                edit(5004);
+                wait_for_port(&mut config, 5004).await;
+                rename(5005);
+                wait_for_port(&mut config, 5005).await;
+                // it is not there for a moment
+                fs::remove_file(&path).unwrap();
+                assert!(!is_changed(&mut config, quiet).await);
+                edit(5006);
+                wait_for_port(&mut config, 5006).await;
+            });
+        });
+    }
+
+    #[test]
+    fn only_new_content_matters() {
+        use notify::event::{AccessKind, DataChange, MetadataKind, RenameMode};
+        let path = Path::new("/config/config.toml");
+        let may_change = |kind, name: &str| {
+            let event = Event::new(kind).add_path(path.with_file_name(name));
+            may_change(&event, path)
+        };
+        for kind in [
+            EventKind::Modify(ModifyKind::Any),
+            EventKind::Modify(ModifyKind::Data(DataChange::Any)),
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+            EventKind::Modify(ModifyKind::Name(RenameMode::To)),
+        ] {
+            assert!(may_change(kind, CONFIG_FILE_NAME), "{kind:?}");
+            assert!(!may_change(kind, "config.toml.new"), "{kind:?}");
+        }
+        // reading it is no reason to read it again
+        for kind in [
+            EventKind::Access(AccessKind::Any),
+            EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)),
+        ] {
+            assert!(!may_change(kind, CONFIG_FILE_NAME), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn unreadable_config_is_kept_when_it_is_replaced() {
+        with_config("backup", ONE_CLIENT, |open| {
+            let mut config = open();
+            let path = config.config_path().to_owned();
+            let mut save = |port| {
+                config.set_port(port);
+                config.write_back();
+                config.flush();
+                assert_eq!(open().port(), port);
+            };
+            let backups = || {
+                let names = (1..).map(|n| path.with_file_name(format!("config.toml.bak{n}")));
+                let backups = names.map_while(|name| fs::read(name).ok());
+                backups.collect::<Vec<_>>()
+            };
+            // a typo, a wrong value, not even text
+            let broken: [&[u8]; 3] = [b"port = 50 00\n", b"port = \"a\"\n", b"\xff\xfe"];
+            save(5001);
+            assert!(backups().is_empty());
+            for (i, content) in broken.into_iter().enumerate() {
+                fs::write(&path, content).unwrap();
+                save(5002);
+                assert_eq!(backups(), broken[..=i]);
+                save(5003);
+            }
+            // the same one again
+            fs::write(&path, broken[2]).unwrap();
+            save(5004);
+            assert_eq!(backups(), broken);
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_config_is_not_replaced_without_a_backup() {
+        use std::os::unix::fs::PermissionsExt;
+        with_config("no-backup", ONE_CLIENT, |open| {
+            let config = open();
+            let path = config.config_path();
+            let broken = "port = 50 00\n";
+            fs::write(path, broken).unwrap();
+            // a backup is as private as the config
+            fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+            back_up_unreadable(path).unwrap();
+            let backup = path.with_file_name("config.toml.bak1");
+            let mode = fs::metadata(&backup).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+            // something which cannot be read at all
+            fs::remove_file(path).unwrap();
+            fs::create_dir(path).unwrap();
+            assert!(replace(path, ONE_CLIENT).is_err());
+            assert!(path.is_dir());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_config_stays_a_link() {
+        with_config("link", ONE_CLIENT, |open| {
+            let mut config = open();
+            let path = config.config_path().to_owned();
+            let target = path.with_file_name("elsewhere.toml");
+            fs::rename(&path, &target).unwrap();
+            std::os::unix::fs::symlink(&target, &path).unwrap();
+            config.set_port(5001);
+            config.write_back();
+            config.flush();
+            assert!(fs::symlink_metadata(&path).unwrap().is_symlink());
+            assert!(fs::read_to_string(&target).unwrap().contains("5001"));
         });
     }
 }

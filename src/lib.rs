@@ -1,3 +1,4 @@
+mod arrangement;
 mod capture;
 pub mod capture_test;
 pub mod client;
@@ -7,6 +8,7 @@ mod close_request;
 mod compatibility;
 pub mod config;
 mod connect;
+mod control;
 mod crypto;
 mod dns;
 mod edges;

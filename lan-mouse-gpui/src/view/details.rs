@@ -5,12 +5,12 @@ use gpui_kit::{
     prelude::FluentBuilder,
     *,
 };
-use lan_mouse_ipc::{ClientHandle, FrontendRequest, Position};
+use lan_mouse_ipc::{ClientHandle, FrontendRequest};
 
 use super::{MainView, widgets::*};
 use crate::{
     model::{CheckKind, CheckResult, Dialog, Failure, Status},
-    theme::{DETAILS_WIDTH, RADIUS_M, RADIUS_S, TextStyles, colors},
+    theme::{DETAILS_WIDTH, TextStyles, colors},
     validate::InputError,
 };
 
@@ -27,17 +27,13 @@ pub(super) struct AdvancedForm {
 }
 
 impl MainView {
-    pub(super) fn render_details(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Option<impl IntoElement> {
+    pub(super) fn render_details(&mut self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
         let c = colors(cx);
         let handle = self.controller.read(cx).model.selected()?;
         let content = if self.controller.read(cx).model.advanced {
             self.render_advanced(handle, cx).into_any_element()
         } else {
-            self.render_overview(handle, window, cx).into_any_element()
+            self.render_overview(handle, cx).into_any_element()
         };
         Some(
             div()
@@ -51,12 +47,7 @@ impl MainView {
         )
     }
 
-    fn render_overview(
-        &self,
-        handle: ClientHandle,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_overview(&self, handle: ClientHandle, cx: &mut Context<Self>) -> impl IntoElement {
         let c = colors(cx);
         let this = self.controller.read(cx);
         let (lang, model, online) = (this.lang, &this.model, this.online());
@@ -74,7 +65,10 @@ impl MainView {
         let maybe_rejected = (status == Status::NotConnected)
             .then(|| model.last_rejected.clone())
             .flatten();
-        let pos = device.config.pos;
+        let arrange_hint = match model.whole_side(handle) {
+            true => lang.arrange_hint_side(),
+            false => lang.arrange_hint(),
+        };
         let active = device.state.active;
         let toggle = Switch::new("enabled")
             .checked(active)
@@ -109,15 +103,10 @@ impl MainView {
         } else {
             content
                 .child(
-                    v_flex()
-                        .gap_2()
-                        .child(
-                            div()
-                                .body()
-                                .text_color(c.text_secondary)
-                                .child(lang.position()),
-                        )
-                        .child(self.position_control(handle, pos, online, window, cx)),
+                    div()
+                        .caption()
+                        .text_color(c.text_secondary)
+                        .child(arrange_hint),
                 )
                 .children(
                     explanation
@@ -216,64 +205,6 @@ impl MainView {
         })
     }
 
-    fn position_control(
-        &self,
-        handle: ClientHandle,
-        current: Position,
-        online: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let c = colors(cx);
-        let lang = self.controller.read(cx).lang;
-        let sides = [
-            (Position::Left, "arrow-left"),
-            (Position::Right, "arrow-right"),
-            (Position::Top, "arrow-up"),
-            (Position::Bottom, "arrow-down"),
-        ];
-        let buttons = sides.map(|(pos, symbol)| {
-            let on = pos == current;
-            let color = if on { c.accent_text } else { c.text_secondary };
-            let button = v_flex()
-                .id(symbol)
-                .flex_1()
-                .items_center()
-                .gap(px(2.))
-                .py(px(6.))
-                .rounded(RADIUS_S)
-                .role(Role::RadioButton)
-                .aria_label(lang.side(pos))
-                .aria_toggled(if on { Toggled::True } else { Toggled::False })
-                .when(on, |this| this.bg(c.accent_soft))
-                .child(icon(symbol, 16., color))
-                .child(div().caption().text_color(color).child(lang.side(pos)))
-                .when(online, |this| {
-                    this.cursor_pointer()
-                        .when(!on, |this| this.hover(|style| style.bg(c.muted)))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.act(cx, |model| model.move_device(handle, pos));
-                        }))
-                });
-            if online {
-                focusable(button, symbol, window, cx)
-            } else {
-                button.opacity(0.5).into_any_element()
-            }
-        });
-        h_flex()
-            .id("position")
-            .role(Role::RadioGroup)
-            .aria_label(lang.position())
-            .w_full()
-            .p(px(2.))
-            .gap(px(2.))
-            .rounded(RADIUS_M)
-            .border_1()
-            .border_color(c.line)
-            .children(buttons)
-    }
-
     fn render_facts(&self, handle: ClientHandle, cx: &mut Context<Self>) -> impl IntoElement {
         let c = colors(cx);
         let this = self.controller.read(cx);
@@ -318,6 +249,10 @@ impl MainView {
                     .clone()
                     .map(|system| row(lang.system(), text(system))),
             )
+            .child(row(
+                lang.displays(),
+                text(lang.display_size(&device.state.displays)),
+            ))
             .children(model.peer_version(handle).map(|version| {
                 row(
                     lang.version(),

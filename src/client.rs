@@ -7,13 +7,18 @@ use std::{
 
 use slab::Slab;
 
-use lan_mouse_ipc::{ClientConfig, ClientHandle, ClientState, Position};
+use lan_mouse_ipc::{
+    ClientConfig, ClientHandle, ClientState, Position,
+    layout::{Point, Rect, bounds},
+};
 
 use crate::config::ConfigClient;
 
 #[derive(Clone, Default)]
 pub struct ClientManager {
     clients: Rc<RefCell<Slab<(ClientConfig, ClientState)>>>,
+    /// clients whose displays have changed
+    resized: Rc<RefCell<HashSet<ClientHandle>>>,
 }
 
 impl ClientManager {
@@ -32,12 +37,17 @@ impl ClientManager {
             fix_ips: config_client.ips.into_iter().collect(),
             port: config_client.port,
             pos: config_client.pos,
+            place: config_client.place,
             cmd: config_client.enter_hook,
             leave_cmd: config_client.leave_hook,
         };
         let state = ClientState {
             active: config_client.active,
             ips: HashSet::from_iter(config.fix_ips.iter().cloned()),
+            room: config_client
+                .room
+                .or_else(|| bounds(&config_client.displays).map(|all| all.size())),
+            displays: config_client.displays,
             ..Default::default()
         };
         let handle = self.add_client();
@@ -230,6 +240,18 @@ impl ClientManager {
         }
     }
 
+    /// Where the user has put the displays of the client, `None` for only the side.
+    /// Returns whether that is new.
+    pub(crate) fn set_place(&self, handle: ClientHandle, place: Option<Point>) -> bool {
+        match self.clients.borrow_mut().get_mut(handle as usize) {
+            Some((c, _)) if c.place != place => {
+                c.place = place;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// update the enter hook command of the client
     pub(crate) fn set_enter_hook(&self, handle: ClientHandle, enter_hook: Option<String>) {
         if let Some((c, _s)) = self.clients.borrow_mut().get_mut(handle as usize) {
@@ -302,6 +324,32 @@ impl ClientManager {
         if let Some((_, s)) = self.clients.borrow_mut().get_mut(handle as usize) {
             s.peer_commit = commit;
         }
+    }
+
+    /// The client told about its displays, empty if it does not know them.
+    pub(crate) fn set_displays(&self, handle: ClientHandle, displays: Vec<Rect>) {
+        if let Some((_, s)) = self.clients.borrow_mut().get_mut(handle as usize) {
+            if s.displays != displays {
+                s.displays = displays;
+                self.resized.borrow_mut().insert(handle);
+            }
+        }
+    }
+
+    /// How much space is kept for the client. Returns whether that is new.
+    pub(crate) fn set_room(&self, handle: ClientHandle, room: (i32, i32)) -> bool {
+        match self.clients.borrow_mut().get_mut(handle as usize) {
+            Some((_, s)) if s.room != Some(room) => {
+                s.room = Some(room);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Clients whose displays have changed since the last call.
+    pub(crate) fn take_resized(&self) -> HashSet<ClientHandle> {
+        self.resized.take()
     }
 
     pub(crate) fn active_addr(&self, handle: ClientHandle) -> Option<SocketAddr> {

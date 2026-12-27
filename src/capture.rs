@@ -1,5 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
+    collections::HashMap,
     rc::Rc,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -7,11 +8,12 @@ use std::{
 
 use futures::StreamExt;
 use input_capture::{
-    CaptureError, CaptureEvent, CaptureHandle, InputCapture, InputCaptureError, Position,
-    WindowIdentifier,
+    CaptureError, CaptureEvent, CaptureHandle, CrossedAt, Edge, InputCapture, InputCaptureError,
+    Position, WindowIdentifier,
 };
 use input_event::{Event, KeyboardEvent, PointerEvent, scancode};
-use lan_mouse_proto::{Capabilities, Message, ProtoEvent};
+use lan_mouse_ipc::layout::Point;
+use lan_mouse_proto::{Capabilities, Message, ProtoEvent, Stretch};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use tokio::{
     task::{JoinHandle, spawn_local},
@@ -20,8 +22,10 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    arrangement::Route,
     connect::{ConnectionId, LanMouseConnection},
-    edges::{Action, Edges},
+    control::Control,
+    edges::{Action, Crossed, Edges},
     latency::{self, Stage},
     peer_health::HEARTBEAT_INTERVAL,
     recovery::{Exit, Recovery},
@@ -36,8 +40,8 @@ pub(crate) struct Capture {
 }
 
 pub(crate) enum ICaptureEvent {
-    /// a client was entered
-    CaptureBegin(CaptureHandle),
+    /// a client was entered, there if that is known
+    CaptureBegin(CaptureHandle, Option<CrossedAt>),
     /// capture disabled
     CaptureDisabled,
     /// capture disabled
@@ -74,10 +78,13 @@ pub(crate) enum CaptureType {
 
 #[derive(Clone, Debug)]
 enum CaptureRequest {
-    /// capture must release the mouse
-    Release,
+    /// Capture must release the mouse. If it had it, the cursor has to be at this
+    /// place afterwards.
+    Release(Option<(i32, i32)>),
     /// add a capture client
     Create(CaptureHandle, Position, CaptureType),
+    /// change where a capture begins
+    Arrange(CaptureHandle, Route),
     /// destory a capture client
     Destroy(CaptureHandle),
     /// reenable input capture
@@ -92,6 +99,7 @@ impl Capture {
     pub(crate) fn new(
         backend: Option<input_capture::Backend>,
         conn: LanMouseConnection,
+        control: Control,
         release_bind: Vec<scancode::Linux>,
         window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
         notify_startup: Option<CancellationToken>,
@@ -105,7 +113,10 @@ impl Capture {
             backend,
             cancellation_token: cancellation_token.clone(),
             edges: Default::default(),
+            routes: Default::default(),
+            arranged: Default::default(),
             conn,
+            control,
             session: None,
             leaving: vec![],
             next_session: 1,
@@ -151,15 +162,22 @@ impl Capture {
             .expect("channel closed");
     }
 
+    /// Change where a capture begins. Until then, it is the whole side.
+    pub(crate) fn arrange(&self, handle: CaptureHandle, route: Route) {
+        self.request_tx
+            .send(CaptureRequest::Arrange(handle, route))
+            .expect("channel closed");
+    }
+
     pub(crate) fn destroy(&self, handle: CaptureHandle) {
         self.request_tx
             .send(CaptureRequest::Destroy(handle))
             .expect("channel closed");
     }
 
-    pub(crate) fn release(&self) {
+    pub(crate) fn release(&self, at: Option<(i32, i32)>) {
         self.request_tx
-            .send(CaptureRequest::Release)
+            .send(CaptureRequest::Release(at))
             .expect("channel closed");
     }
 
@@ -198,11 +216,14 @@ macro_rules! debounce {
 
 /// a session and the connection it belongs to
 struct Session {
+    id: u32,
     handle: CaptureHandle,
     connection: ConnectionId,
     outbox: Outbox,
     /// whether the client supports [`PointerEvent::Scroll`]
     gestures: bool,
+    /// whether the client was told where the cursor appears and comes back
+    placed: bool,
 }
 
 /// what a client is told when the capture is released
@@ -223,6 +244,8 @@ struct CaptureTask {
     backend: Option<input_capture::Backend>,
     cancellation_token: CancellationToken,
     conn: LanMouseConnection,
+    /// who has just controlled this device
+    control: Control,
     /// what the active client was sent, if it supports sessions
     session: Option<Session>,
     /// sessions whose end was not acknowledged yet
@@ -230,6 +253,10 @@ struct CaptureTask {
     next_session: u32,
     /// all captures and whether they may be used
     edges: Edges,
+    /// what is behind each of them
+    routes: HashMap<CaptureHandle, Route>,
+    /// what the backend knows about that
+    arranged: HashMap<CaptureHandle, Edge>,
     event_tx: Sender<ICaptureEvent>,
     release_bind: Rc<RefCell<Vec<scancode::Linux>>>,
     request_rx: Receiver<CaptureRequest>,
@@ -244,19 +271,71 @@ impl CaptureTask {
             self.conn.forget(handle);
         }
         self.edges.remove(handle);
+        self.routes.remove(&handle);
+        self.arranged.remove(&handle);
         self.leaving.retain(|session| session.handle != handle);
     }
 
-    /// Tell the backend at which positions it may capture.
+    /// Tell the backend which edges it may capture.
     fn sync_open(&self, capture: &mut InputCapture) {
-        for pos in [
-            Position::Left,
-            Position::Right,
-            Position::Top,
-            Position::Bottom,
-        ] {
-            capture.set_open(pos, self.edges.open_at(pos));
+        for (handle, _) in self.edges.positions() {
+            capture.set_open(handle, self.edges.is_open(handle));
         }
+    }
+
+    /// Whether the client knows what to do with a place.
+    fn supports_places(&self, handle: CaptureHandle) -> bool {
+        let needed = [Capabilities::SESSIONS, Capabilities::LAYOUT];
+        let capabilities = self.conn.capabilities(handle);
+        needed.iter().all(|&c| capabilities.contains(c))
+            && self.routes.get(&handle).is_some_and(|r| r.link.is_some())
+    }
+
+    /// Tell the backend where the edges are. This also depends on the version of the
+    /// clients: older ones are entered and left at a whole side.
+    fn sync_edges(&mut self, capture: &mut InputCapture) {
+        for (handle, _) in self.edges.positions() {
+            let Some(route) = self.routes.get(&handle) else {
+                continue;
+            };
+            let mut edge = route.edge.clone();
+            if !self.supports_places(handle) {
+                edge.whole = edge.whole.or(route.fallback.map(to_capture_pos));
+            }
+            if self.arranged.get(&handle) != Some(&edge) {
+                capture.arrange(handle, edge.clone());
+                self.arranged.insert(handle, edge);
+            }
+        }
+    }
+
+    /// Where the cursor comes back from this client.
+    fn way_back(&self, handle: CaptureHandle, session: u32) -> Option<Message> {
+        let link = self.routes.get(&handle)?.link.as_ref()?;
+        let stretches = link.way_back().iter().map(|stretch| Stretch {
+            pos: to_proto_pos(to_capture_pos(stretch.side)),
+            from: stretch.from,
+            to: stretch.to,
+        });
+        Some(Message::WayBack {
+            session,
+            stretches: stretches.collect(),
+        })
+    }
+
+    /// Where the cursor appears on this client.
+    fn entrance(&self, handle: CaptureHandle, crossed: CrossedAt) -> Option<ProtoEvent> {
+        if !self.supports_places(handle) {
+            return None;
+        }
+        let link = self.routes.get(&handle)?.link.as_ref()?;
+        let point = Point {
+            x: crossed.x,
+            y: crossed.y,
+        };
+        let Point { x, y } = link.enter(to_ipc_pos(crossed.pos), point);
+        let pos = to_proto_pos(crossed.pos.opposite());
+        Some(ProtoEvent::EnterAt { pos, x, y })
     }
 
     async fn run(mut self) {
@@ -300,8 +379,11 @@ impl CaptureTask {
                             break;
                         }
                         CaptureRequest::Create(h, p, t) => self.edges.add(h, p, t),
+                        CaptureRequest::Arrange(h, route) => {
+                            self.routes.insert(h, route);
+                        }
                         CaptureRequest::Destroy(h) => self.remove_capture(h),
-                        CaptureRequest::Release | CaptureRequest::Probe(_) => {
+                        CaptureRequest::Release(_) | CaptureRequest::Probe(_) => {
                             /* nothing to do */
                         }
                         CaptureRequest::SetReleaseBind(bind) => {
@@ -348,6 +430,7 @@ impl CaptureTask {
     }
 
     async fn create_captures(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
+        self.arranged.clear();
         for (handle, pos) in self.edges.positions() {
             tokio::select! {
                 r = capture.create(handle, pos) => r?,
@@ -381,10 +464,14 @@ impl CaptureTask {
                 _ = sleep_until(resend) => self.resend(capture, Instant::now()).await?,
                 e = self.request_rx.recv() => match e.expect("channel closed") {
                     CaptureRequest::Reenable => { /* already active */ },
-                    CaptureRequest::Release => self.release_capture(capture).await?,
+                    CaptureRequest::Release(at) => self.release_at(capture, at).await?,
                     CaptureRequest::Create(h, p, t) => {
                         self.edges.add(h, p, t);
                         capture.create(h, p).await?;
+                    }
+                    CaptureRequest::Arrange(h, route) => {
+                        self.routes.insert(h, route);
+                        self.sync_edges(capture);
                     }
                     CaptureRequest::Probe(h) => self.edges.want(h),
                     CaptureRequest::Destroy(h) => {
@@ -470,6 +557,20 @@ impl CaptureTask {
             {
                 log::info!("releasing capture: left remote client device region");
                 self.release_capture(capture).await?;
+            }
+            // the same, and the cursor continues at the matching place
+            Message::Event(ProtoEvent::LeaveAt { session, pos, x, y })
+                if self.session.as_ref().is_some_and(|s| s.id == session)
+                    && self.active_client == Some(handle)
+                    && self.state == State::Sending =>
+            {
+                log::info!("releasing capture: left remote client device region");
+                let link = self.routes.get(&handle).and_then(|r| r.link.as_ref());
+                let point = link.map(|link| link.back(from_proto_pos(pos), Point { x, y }));
+                self.release_capture(capture).await?;
+                if let Some(Point { x, y }) = point {
+                    capture.place_cursor(x, y);
+                }
             }
             _ => {}
         }
@@ -559,6 +660,7 @@ impl CaptureTask {
                 Action::Drop => self.conn.close(handle),
             }
         }
+        self.sync_edges(capture);
         self.sync_open(capture);
         // Not earlier, so that nothing is captured before the edges are closed
         // when we continue after having been stopped.
@@ -571,6 +673,14 @@ impl CaptureTask {
         if let (Ok(()), Some(session)) = (&sent, &self.session) {
             let held = session.outbox.held();
             sent = self.conn.send_on(session.connection, held, handle).await;
+            // It may have been lost, or the displays have changed.
+            let way_back = self.way_back(handle, session.id);
+            if let (Ok(()), true, Some(way_back)) = (&sent, session.placed, way_back) {
+                sent = self
+                    .conn
+                    .send_on(session.connection, way_back, handle)
+                    .await;
+            }
         }
         if let Err(e) = sent {
             log::warn!("releasing capture: {e}");
@@ -620,16 +730,22 @@ impl CaptureTask {
         let Some(pos) = self.edges.pos(handle) else {
             return Ok(());
         };
+        let crossed_at = capture.crossed_at();
+        let pos = crossed_at.map_or(pos, |crossed| crossed.pos);
+        let crossed = match capture.is_exact() {
+            true => Crossed::Capture(handle),
+            false => Crossed::Side(pos),
+        };
 
         if event == CaptureEvent::Crossed {
-            self.crossed_closed(pos);
+            self.crossed_closed(crossed, crossed_at);
             return Ok(());
         }
 
         // Backends which do not know about closed edges capture there as well,
         // and any backend may have done so just before the edge was closed.
-        if event == CaptureEvent::Begin && !self.edges.open_at(pos) {
-            self.crossed_closed(pos);
+        if event == CaptureEvent::Begin && !self.edges.open_at(crossed) {
+            self.crossed_closed(crossed, crossed_at);
             return self.release_capture(capture).await;
         }
 
@@ -637,11 +753,23 @@ impl CaptureTask {
         if !self.edges.is_outgoing(handle) {
             if event == CaptureEvent::Begin {
                 self.event_tx
-                    .send(ICaptureEvent::CaptureBegin(handle))
+                    .send(ICaptureEvent::CaptureBegin(handle, crossed_at))
                     .expect("channel closed");
             }
             // we dont care about other events from incoming handles
             return Ok(());
+        }
+
+        if event == CaptureEvent::Begin {
+            // Other backends do not tell where it was. They may have captured because of
+            // the user, so nothing changes for them.
+            let peer = self.conn.fingerprint(handle);
+            let is_taken = peer.is_some_and(|peer| self.control.is_taken(&peer, Instant::now()));
+            if crossed_at.is_some() && is_taken {
+                log::info!("not entering client {handle}, which has just controlled this device");
+                return self.release_capture(capture).await;
+            }
+            log::debug!("client {handle} is entered at {crossed_at:?}");
         }
 
         let opposite_pos = to_proto_pos(pos.opposite());
@@ -660,8 +788,17 @@ impl CaptureTask {
                     self.repeat_before_entering(handle, now).await;
                     let session = self.next_session;
                     self.next_session += 1;
-                    let (outbox, frame) = Outbox::enter(session, opposite_pos, now, clock);
+                    let entrance = crossed_at.and_then(|at| self.entrance(handle, at));
+                    let way_back = self.way_back(handle, session);
+                    if let (Some(_), Some(way_back)) = (entrance, way_back) {
+                        // if this fails, the next one does as well
+                        let _ = self.conn.send_on(connection, way_back, handle).await;
+                    }
+                    let enter = entrance.unwrap_or(ProtoEvent::Enter(opposite_pos));
+                    let (outbox, frame) = Outbox::enter(session, enter, now, clock);
                     entered = Some(Session {
+                        id: session,
+                        placed: entrance.is_some(),
                         handle,
                         connection,
                         outbox,
@@ -730,11 +867,11 @@ impl CaptureTask {
     }
 
     /// The user pushed against an edge at which nothing may be captured.
-    fn crossed_closed(&mut self, pos: Position) {
-        let (incoming, unreachable) = self.edges.crossed_closed(pos, Instant::now());
+    fn crossed_closed(&mut self, crossed: Crossed, at: Option<CrossedAt>) {
+        let (incoming, unreachable) = self.edges.crossed_closed(crossed, Instant::now());
         for handle in incoming {
             self.event_tx
-                .send(ICaptureEvent::CaptureBegin(handle))
+                .send(ICaptureEvent::CaptureBegin(handle, at))
                 .expect("channel closed");
         }
         for handle in unreachable {
@@ -758,6 +895,21 @@ impl CaptureTask {
     async fn release_capture(&mut self, capture: &mut InputCapture) -> Result<(), CaptureError> {
         self.release_capture_with(capture, Farewell::Leave, Instant::now())
             .await
+    }
+
+    /// A peer has entered here, maybe while we were entering it. Then its cursor was
+    /// already placed, but our capture has kept it at the edge.
+    async fn release_at(
+        &mut self,
+        capture: &mut InputCapture,
+        at: Option<(i32, i32)>,
+    ) -> Result<(), CaptureError> {
+        let captured = self.active_client.is_some();
+        self.release_capture(capture).await?;
+        if let (true, Some((x, y))) = (captured, at) {
+            capture.place_cursor(x, y);
+        }
+        Ok(())
     }
 
     async fn release_capture_with(
@@ -852,7 +1004,7 @@ enum State {
     Sending,
 }
 
-fn to_capture_pos(pos: lan_mouse_ipc::Position) -> input_capture::Position {
+pub(crate) fn to_capture_pos(pos: lan_mouse_ipc::Position) -> input_capture::Position {
     match pos {
         lan_mouse_ipc::Position::Left => input_capture::Position::Left,
         lan_mouse_ipc::Position::Right => input_capture::Position::Right,
@@ -861,7 +1013,25 @@ fn to_capture_pos(pos: lan_mouse_ipc::Position) -> input_capture::Position {
     }
 }
 
-fn to_proto_pos(pos: input_capture::Position) -> lan_mouse_proto::Position {
+pub(crate) fn to_ipc_pos(pos: input_capture::Position) -> lan_mouse_ipc::Position {
+    match pos {
+        input_capture::Position::Left => lan_mouse_ipc::Position::Left,
+        input_capture::Position::Right => lan_mouse_ipc::Position::Right,
+        input_capture::Position::Top => lan_mouse_ipc::Position::Top,
+        input_capture::Position::Bottom => lan_mouse_ipc::Position::Bottom,
+    }
+}
+
+pub(crate) fn from_proto_pos(pos: lan_mouse_proto::Position) -> lan_mouse_ipc::Position {
+    match pos {
+        lan_mouse_proto::Position::Left => lan_mouse_ipc::Position::Left,
+        lan_mouse_proto::Position::Right => lan_mouse_ipc::Position::Right,
+        lan_mouse_proto::Position::Top => lan_mouse_ipc::Position::Top,
+        lan_mouse_proto::Position::Bottom => lan_mouse_ipc::Position::Bottom,
+    }
+}
+
+pub(crate) fn to_proto_pos(pos: input_capture::Position) -> lan_mouse_proto::Position {
     match pos {
         input_capture::Position::Left => lan_mouse_proto::Position::Left,
         input_capture::Position::Right => lan_mouse_proto::Position::Right,
@@ -904,6 +1074,7 @@ mod tests {
     use super::*;
     use crate::{listen::tests::received, session::Inbox};
     use input_event::{Scroll, ScrollPhase};
+    use lan_mouse_ipc::layout::{Link, Rect};
     use std::future::Future;
     use tokio::task::LocalSet;
     use webrtc_util::Conn;
@@ -953,10 +1124,13 @@ mod tests {
                     backend,
                     cancellation_token: CancellationToken::new(),
                     conn,
+                    control: Default::default(),
                     session: None,
                     leaving: vec![],
                     next_session: 1,
                     edges,
+                    routes: Default::default(),
+                    arranged: Default::default(),
                     event_tx,
                     release_bind: Rc::new(RefCell::new(vec![scancode::Linux::KeyLeftCtrl])),
                     request_rx,
@@ -1012,6 +1186,12 @@ mod tests {
 
         async fn release(&mut self) {
             self.task.release_capture(&mut self.capture).await.unwrap();
+        }
+
+        /// where the capture has put the cursor
+        fn cursor(&self) -> (i32, i32) {
+            let at = self.capture.crossed_at().expect("dummy");
+            (at.x, at.y)
         }
 
         async fn reply(&mut self, message: Message) {
@@ -1200,5 +1380,203 @@ mod tests {
             assert_eq!(after[4..], before[..1], "the new session");
             assert!(test.task.leaving.is_empty());
         });
+    }
+
+    /// The displays of the peer are to the left of ours, 40 further down.
+    fn route() -> Route {
+        let ours = [Rect::new(0, 0, 1500, 1000)];
+        let theirs = [Rect::new(-50, 10, 2000, 1200)];
+        let block = Rect::new(-2000, 40, 2000, 1200);
+        Route {
+            edge: Edge::default(),
+            fallback: Some(lan_mouse_ipc::Position::Left),
+            link: Some(Link::placed(&ours, &theirs, &block)),
+        }
+    }
+
+    #[test]
+    fn cursor_appears_at_the_matching_place_and_comes_back_there() {
+        run(async {
+            let mut test = Test::new().await;
+            test.task.routes.insert(test.handle, route());
+            test.enter().await;
+            let messages = received(&test.peer);
+            let [way_back, Message::Frame(enter)] = messages[..] else {
+                panic!("{messages:?}");
+            };
+            let Message::WayBack { session, stretches } = way_back else {
+                panic!("{way_back:?}");
+            };
+            assert_eq!(session, enter.session);
+            // in the coordinates of the peer
+            let stretch = Stretch {
+                pos: lan_mouse_proto::Position::Right,
+                from: 10,
+                to: 970,
+            };
+            assert_eq!(stretches[..], [stretch]);
+            let at = ProtoEvent::EnterAt {
+                pos: lan_mouse_proto::Position::Right,
+                x: 1948,
+                y: 70,
+            };
+            assert_eq!(enter.event, Some(at));
+
+            // it may get lost
+            test.heartbeat(100).await;
+            assert!(received(&test.peer).contains(&way_back));
+
+            let leave = |session| ProtoEvent::LeaveAt {
+                session,
+                pos: lan_mouse_proto::Position::Right,
+                x: 1949,
+                y: 70,
+            };
+            // left over from an earlier capture
+            test.reply(leave(enter.session).into()).await;
+            assert_eq!(test.task.active_client, Some(test.handle));
+            test.task.state = State::Sending;
+            test.reply(leave(enter.session - 1).into()).await;
+            assert_eq!(test.task.active_client, Some(test.handle));
+            assert_eq!(test.cursor(), (0, 100));
+            test.reply(leave(enter.session).into()).await;
+            assert_eq!(test.task.active_client, None);
+            // just inside of the edge which was crossed, at the same height
+            assert_eq!(test.cursor(), (1, 100));
+        });
+    }
+
+    #[test]
+    fn keys_are_released_when_the_cursor_comes_back() {
+        run(async {
+            let mut test = Test::new().await;
+            test.task.routes.insert(test.handle, route());
+            test.enter().await;
+            test.key(1).await;
+            test.task.state = State::Sending;
+            let mut inbox = Inbox::default();
+            let mut delivered = vec![];
+            let mut session = 0;
+            for message in received(&test.peer) {
+                if let Message::Frame(frame) = message {
+                    session = frame.session;
+                    inbox.receive(frame, test.start, &mut delivered);
+                }
+            }
+            assert_eq!(delivered.len(), 2, "entered with a key down");
+            let leave = ProtoEvent::LeaveAt {
+                session,
+                pos: lan_mouse_proto::Position::Right,
+                x: 1949,
+                y: 70,
+            };
+            test.reply(leave.into()).await;
+            assert_eq!(test.task.active_client, None);
+            delivered.clear();
+            for message in received(&test.peer) {
+                if let Message::Frame(frame) = message {
+                    inbox.receive(frame, test.start, &mut delivered);
+                }
+            }
+            let released = |event: &ProtoEvent| {
+                let ProtoEvent::Input(Event::Keyboard(key)) = event else {
+                    return false;
+                };
+                matches!(
+                    key,
+                    KeyboardEvent::Key {
+                        key: A,
+                        state: 0,
+                        ..
+                    }
+                )
+            };
+            assert!(delivered.iter().any(|d| released(&d.event)));
+            let last = delivered.last().map(|d| d.event);
+            assert!(matches!(last, Some(ProtoEvent::Leave(_))), "{last:?}");
+        });
+    }
+
+    #[test]
+    fn cursor_of_a_peer_which_enters_at_the_same_time_is_not_kept_at_the_edge() {
+        run(async {
+            let mut test = Test::new().await;
+            let at = Some((700, 800));
+            // nothing was captured, so it is already there, or even further
+            test.task.release_at(&mut test.capture, at).await.unwrap();
+            assert_eq!(test.cursor(), (0, 100));
+            for (at, expected) in [(None, (0, 100)), (at, (700, 800))] {
+                test.enter().await;
+                test.task.release_at(&mut test.capture, at).await.unwrap();
+                assert_eq!(test.task.active_client, None);
+                assert_eq!(test.cursor(), expected);
+            }
+        });
+    }
+
+    #[test]
+    fn two_devices_never_enter_each_other_at_the_same_time() {
+        run(async {
+            let mut test = Test::new().await;
+            let begin = CaptureEvent::Begin;
+            let (peer, other) = ("fingerprint", "another");
+            let now = Instant::now();
+            // The peer has entered while the cursor crosses the edge here, or has just
+            // left. An hour in the future, so that a slow test does not matter.
+            let hour = MS * 3_600_000;
+            test.task.control.taken(peer, now + hour);
+            received(&test.peer);
+            test.event(begin).await;
+            assert_eq!(test.task.active_client, None);
+            assert_eq!(received(&test.peer), []);
+            // something else controls this device
+            test.task.control = Default::default();
+            test.task.control.taken(other, now + hour);
+            test.event(begin).await;
+            assert_eq!(test.task.active_client, Some(test.handle));
+            // the peer enters nevertheless, because it did not know: this gives way
+            test.task
+                .release_at(&mut test.capture, Some((700, 800)))
+                .await
+                .unwrap();
+            assert_eq!(test.task.active_client, None);
+
+            // soon after, it can be entered again
+            let control = Control::default();
+            control.taken(peer, now);
+            let is_taken = |ms: u32| control.is_taken(peer, now + MS * ms);
+            assert!(is_taken(0) && is_taken(100) && !is_taken(200));
+        });
+    }
+
+    #[test]
+    fn whole_side_is_used_if_the_peer_does_not_know_places() {
+        let before = Capabilities::SESSIONS | Capabilities::SCROLL;
+        for (capabilities, whole) in [
+            // aacd1ff
+            (before, true),
+            // 40c1699
+            (Capabilities::SESSIONS, true),
+            // b2ee547, v0.12.0 and v0.11.0
+            (Capabilities::NONE, true),
+            (Capabilities::ALL, false),
+        ] {
+            run(async {
+                let mut test = Test::with(capabilities).await;
+                test.task.routes.insert(test.handle, route());
+                test.heartbeat(100).await;
+                let edge = &test.task.arranged[&test.handle];
+                assert_eq!(edge.whole.is_some(), whole, "{capabilities:?}");
+                received(&test.peer);
+                test.enter().await;
+                let enter = ProtoEvent::Enter(lan_mouse_proto::Position::Right);
+                let messages = received(&test.peer);
+                let plain = messages.iter().all(|message| match message {
+                    Message::Frame(frame) => frame.event == Some(enter),
+                    message => *message == enter.into(),
+                });
+                assert_eq!(plain, whole, "{capabilities:?} {messages:?}");
+            });
+        }
     }
 }

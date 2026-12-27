@@ -384,6 +384,12 @@ impl InputEmulation {
         self.emulation.resync();
     }
 
+    /// Put the cursor here, or as close as possible. Backends which cannot do that
+    /// leave it where it is.
+    pub fn place(&mut self, x: i32, y: i32) {
+        self.emulation.place(x, y);
+    }
+
     pub fn has_pressed_keys(&self, handle: EmulationHandle) -> bool {
         self.pressed
             .get(&handle)
@@ -410,6 +416,9 @@ trait Emulation: Send {
 
     /// see [`InputEmulation::resync`]
     fn resync(&mut self) {}
+
+    /// see [`InputEmulation::place`]
+    fn place(&mut self, _x: i32, _y: i32) {}
 }
 
 #[cfg(test)]

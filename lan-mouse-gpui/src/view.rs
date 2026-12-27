@@ -18,13 +18,14 @@ use gpui_kit::{
     },
     *,
 };
-use lan_mouse_ipc::{ClientHandle, FrontendRequest, Position};
+use lan_mouse_ipc::{ClientHandle, FrontendRequest};
 
 use crate::{
     controller::{Controller, ControllerEvent},
     model::{Dialog, Effect, Model, Page, Screen, Toast},
     theme::{BAR_HEIGHT, TextStyles, colors},
 };
+use desk::Drag;
 use details::AdvancedForm;
 use dialogs::DialogView;
 pub use widgets::AppAssets;
@@ -36,9 +37,8 @@ pub struct MainView {
     dialog: Option<(DialogId, Dialog)>,
     advanced: Option<AdvancedForm>,
     desk_size: Rc<Cell<Option<gpui_kit::Size<Pixels>>>>,
-    desk_bounds: Rc<Cell<Bounds<Pixels>>>,
-    /// where the dragged device would be dropped
-    drop_side: Option<Position>,
+    /// the device that is being dragged
+    drag: Option<Drag>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -62,7 +62,15 @@ impl MainView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let view = cx.entity().downgrade();
+        let own_window = window.window_handle();
         let subscriptions = vec![
+            // wherever the focus is
+            cx.intercept_keystrokes(move |event, window, cx| {
+                if event.keystroke.key == "escape" && window.window_handle() == own_window {
+                    let _ = view.update(cx, |this, cx| this.cancel_drag(window, cx));
+                }
+            }),
             cx.observe_in(&controller, window, |this, _, window, cx| {
                 this.sync(window, cx);
                 cx.notify();
@@ -80,8 +88,7 @@ impl MainView {
             dialog: None,
             advanced: None,
             desk_size: Default::default(),
-            desk_bounds: Default::default(),
-            drop_side: None,
+            drag: None,
             _subscriptions: subscriptions,
         }
     }
@@ -333,7 +340,7 @@ impl Render for MainView {
                         .child(self.render_hint(cx)),
                 )
                 .child(div().w(px(1.)).h_full().flex_none().bg(c.line))
-                .children(self.render_details(window, cx))
+                .children(self.render_details(cx))
                 .into_any_element(),
         };
         v_flex()

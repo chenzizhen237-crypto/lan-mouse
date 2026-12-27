@@ -1,8 +1,10 @@
 use crate::{
+    arrangement::{self, Peer, Put, Route, Side},
     capture::{Capture, CaptureType, ICaptureEvent},
     client::ClientManager,
     config::{Config, ConfigClient},
     connect::LanMouseConnection,
+    control::Control,
     crypto,
     dns::{DnsEvent, DnsResolver},
     emulation::{Emulation, EmulationEvent},
@@ -13,6 +15,7 @@ use input_event::scancode;
 use lan_mouse_ipc::{
     AsyncFrontendListener, ClientHandle, FrontendEvent, FrontendRequest, IpcError,
     IpcListenerCreationError, MIN_RELEASE_BIND_KEYS, Position, Status,
+    layout::{ASSUMED_SIZE, Point, Rect, valid_point},
 };
 use local_channel::mpsc::{Receiver, channel};
 use log;
@@ -21,10 +24,10 @@ use std::{
     io,
     net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex, RwLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use thiserror::Error;
-use tokio::{process::Command, signal, sync::Notify};
+use tokio::{process::Command, signal, sync::Notify, time::MissedTickBehavior};
 use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Error)]
@@ -80,6 +83,12 @@ pub struct Service {
     notify_window_id: Option<CancellationToken>,
     /// the client that currently receives our input
     active_client: Option<ClientHandle>,
+    /// our displays, empty if they are not known
+    displays: Vec<Rect>,
+    /// what the capture was told about each of its edges
+    routes: HashMap<ClientHandle, Route>,
+    /// what peers have told about their displays
+    unsaved: Unsaved,
 }
 
 #[derive(Debug)]
@@ -87,11 +96,50 @@ struct Incoming {
     fingerprint: String,
     addr: SocketAddr,
     pos: Position,
+    /// it controls this device
+    entered: bool,
+    /// where the cursor leads back, empty if it did not tell
+    way_back: Vec<Side>,
 }
 
 /// how long to wait for the frontend to report its window identifier
 /// before starting input capture / emulation without one
 const WINDOW_ID_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// how often to look for changed displays, here and on other devices
+const DISPLAYS_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How long the displays of the clients have to stay the same before they are saved,
+/// and how often that happens at most. Peers decide when they change.
+const STABLE: Duration = Duration::from_secs(5);
+const MIN_SAVE_INTERVAL: Duration = Duration::from_secs(60);
+
+/// when to save what peers have changed
+#[derive(Default)]
+struct Unsaved {
+    changed: Option<Instant>,
+    saved: Option<Instant>,
+}
+
+impl Unsaved {
+    fn change(&mut self, now: Instant) {
+        self.changed = Some(now);
+    }
+
+    /// Whether to save now, which is only said once.
+    fn due(&mut self, now: Instant) -> bool {
+        let over = |since: Instant, time| now.saturating_duration_since(since) >= time;
+        let due = self.changed.is_some_and(|changed| over(changed, STABLE))
+            && self
+                .saved
+                .is_none_or(|saved| over(saved, MIN_SAVE_INTERVAL));
+        if due {
+            self.changed = None;
+            self.saved = Some(now);
+        }
+        due
+    }
+}
 
 /// `None` if there is no portal backend that could make use of the identifier
 fn to_emulation_window_id(
@@ -170,9 +218,11 @@ impl Service {
                 }
             });
         }
+        let control = Control::default();
         let capture = Capture::new(
             capture_backend,
             conn,
+            control.clone(),
             config.release_bind(),
             Arc::clone(&capture_window_id),
             notify_window_id.clone(),
@@ -181,6 +231,7 @@ impl Service {
         let emulation = Emulation::new(
             emulation_backend,
             listener,
+            control,
             Arc::clone(&emulation_window_id),
             notify_window_id.clone(),
         );
@@ -211,11 +262,15 @@ impl Service {
             emulation_window_id,
             notify_window_id,
             active_client: None,
+            displays: vec![],
+            routes: Default::default(),
+            unsaved: Default::default(),
         };
         Ok(service)
     }
 
     pub async fn run(&mut self) -> Result<(), ServiceError> {
+        self.check_displays();
         let active = self.client_manager.active_clients();
         for handle in active.iter() {
             // small hack: `activate_client()` checks, if the client
@@ -227,6 +282,7 @@ impl Service {
         for handle in active {
             self.activate_client(handle);
         }
+        self.place_displaced();
 
         #[cfg(windows)]
         let close_requested = crate::close_request::listen()?;
@@ -234,8 +290,13 @@ impl Service {
         #[cfg(not(windows))]
         let close_requested = CancellationToken::new();
 
+        let mut check_displays = tokio::time::interval(DISPLAYS_INTERVAL);
+        check_displays.set_missed_tick_behavior(MissedTickBehavior::Delay);
         loop {
+            // whatever has happened, this only does something if it matters
+            self.arrange();
             tokio::select! {
+                _ = check_displays.tick() => self.check_displays(),
                 request = self.frontend_listener.next() => self.handle_frontend_request(request),
                 _ = self.frontend_event_pending.notified() => self.handle_frontend_pending().await,
                 event = self.emulation.event() => self.handle_emulation_event(event),
@@ -260,6 +321,10 @@ impl Service {
         self.emulation.terminate().await;
         log::debug!("terminating dns resolver ...");
         self.resolver.terminate().await;
+        if self.unsaved.changed.is_some() {
+            self.save_config();
+        }
+        self.config.flush();
 
         Ok(())
     }
@@ -310,6 +375,10 @@ impl Service {
                 self.update_pos(handle, pos);
                 self.save_config();
             }
+            FrontendRequest::UpdatePlace(handle, place) => {
+                self.update_place(handle, place);
+                self.save_config();
+            }
             FrontendRequest::ResolveDns(handle) => self.resolve(handle),
             FrontendRequest::Sync => self.sync_frontend(),
             FrontendRequest::RemoveAuthorizedKey(key) => {
@@ -329,7 +398,7 @@ impl Service {
             }
             // the listener remembers which connection asked for it
             FrontendRequest::WatchControl => self.notify_control(),
-            FrontendRequest::ReleaseCapture => self.capture.release(),
+            FrontendRequest::ReleaseCapture => self.capture.release(None),
             FrontendRequest::SetReleaseBind(keys) => self.set_release_bind(keys),
         }
     }
@@ -340,6 +409,76 @@ impl Service {
         let release_bind = self.config.release_bind();
         let release_bind = release_bind.into_iter().map(|key| key as u32).collect();
         self.notify_frontend(FrontendEvent::ReleaseBind(release_bind));
+        self.notify_frontend(FrontendEvent::Displays(self.displays.clone()));
+    }
+
+    /// Look for changes of our displays and those of the clients.
+    fn check_displays(&mut self) {
+        let displays = arrangement::our_displays();
+        // there may be none for a moment while they are reconfigured
+        if !displays.is_empty() && displays != self.displays {
+            log::info!("{} displays", displays.len());
+            self.displays.clone_from(&displays);
+            self.emulation.set_displays(displays.clone());
+            self.notify_frontend(FrontendEvent::Displays(displays));
+        }
+        for handle in self.client_manager.take_resized() {
+            // it is needed when the client is offline
+            self.unsaved.change(Instant::now());
+            self.broadcast_client(handle);
+        }
+        if self.unsaved.due(Instant::now()) {
+            self.save_config();
+        }
+    }
+
+    /// Our displays. Without knowing them, only the side of a client has a meaning.
+    fn screens(&self) -> Vec<Rect> {
+        match self.displays[..] {
+            [] => vec![Rect::new(0, 0, ASSUMED_SIZE.0, ASSUMED_SIZE.1)],
+            _ => self.displays.clone(),
+        }
+    }
+
+    /// Tell the capture where the clients are, as far as it does not know yet.
+    fn arrange(&mut self) {
+        let mut clients = self.client_manager.get_client_states();
+        for (handle, room) in arrangement::grow(&self.screens(), &mut clients) {
+            self.client_manager.set_room(handle, room);
+            self.unsaved.change(Instant::now());
+            self.broadcast_client(handle);
+        }
+        let incoming = self.incoming_conn_info.iter();
+        let peers = incoming.map(|(&handle, incoming)| Peer {
+            handle,
+            client: self.client_manager.get_client(incoming.addr),
+            entered: incoming.entered,
+            way_back: &incoming.way_back,
+            pos: incoming.pos,
+        });
+        let peers: Vec<_> = peers.collect();
+        for (handle, route) in arrangement::routes(&self.displays, &clients, &peers) {
+            if self.routes.get(&handle) != Some(&route) {
+                self.capture.arrange(handle, route.clone());
+                self.routes.insert(handle, route);
+            }
+        }
+    }
+
+    fn create_capture(&mut self, handle: ClientHandle, pos: Position, capture_type: CaptureType) {
+        self.routes.remove(&handle);
+        self.capture.create(handle, pos, capture_type);
+    }
+
+    fn destroy_capture(&mut self, handle: ClientHandle) {
+        self.routes.remove(&handle);
+        self.capture.destroy(handle);
+    }
+
+    fn incoming(&mut self, addr: SocketAddr) -> Option<&mut Incoming> {
+        self.incoming_conn_info
+            .values_mut()
+            .find(|i| i.addr == addr)
     }
 
     fn set_release_bind(&mut self, keys: Vec<u32>) {
@@ -380,14 +519,15 @@ impl Service {
                 active: s.active,
                 enter_hook: c.cmd,
                 leave_hook: c.leave_cmd,
+                place: c.place,
+                displays: s.displays,
+                room: s.room,
             })
             .collect();
         self.config.set_clients(clients);
         let authorized_keys = self.authorized_keys.read().expect("lock").clone();
         self.config.set_authorized_keys(authorized_keys);
-        if let Err(e) = self.config.write_back() {
-            log::warn!("failed to write config: {e}");
-        }
+        self.config.write_back();
     }
 
     fn handle_config_change(&mut self) {
@@ -404,6 +544,7 @@ impl Service {
             }
             self.notify_frontend(FrontendEvent::Created(handle, c, s));
         }
+        self.place_displaced();
         let release_bind = self.config.release_bind();
         self.capture.set_release_bind(release_bind);
         let authorized_keys = self.config.authorized_fingerprints();
@@ -442,6 +583,21 @@ impl Service {
                     self.update_incoming(addr, pos, fingerprint);
                 }
             }
+            EmulationEvent::WayBack { addr, way_back } => {
+                if let Some(incoming) = self.incoming(addr) {
+                    incoming.way_back = way_back;
+                }
+            }
+            EmulationEvent::Left { addr } => {
+                if let Some(incoming) = self.incoming(addr) {
+                    incoming.entered = false;
+                }
+            }
+            EmulationEvent::Controls { addr } => {
+                if let Some(incoming) = self.incoming(addr) {
+                    incoming.entered = true;
+                }
+            }
             EmulationEvent::Disconnected { addr } => {
                 if let Some(addr) = self.remove_incoming(addr) {
                     self.notify_frontend(FrontendEvent::IncomingDisconnected(addr));
@@ -469,7 +625,14 @@ impl Service {
                 self.emulation_status = Status::Enabled;
                 self.notify_frontend(FrontendEvent::EmulationStatus(self.emulation_status));
             }
-            EmulationEvent::ReleaseNotify => self.capture.release(),
+            EmulationEvent::ReleaseNotify { at } => {
+                // it comes from the peer
+                let ours = |&(x, y): &(i32, i32)| {
+                    let point = Rect::new(x, y, 1, 1);
+                    self.displays.iter().any(|d| d.overlaps(&point))
+                };
+                self.capture.release(at.filter(ours));
+            }
             EmulationEvent::Connected { addr, fingerprint } => {
                 // it is back, so do not wait until it is looked for again
                 if let Some(handle) = self.client_manager.get_client(addr) {
@@ -493,11 +656,11 @@ impl Service {
 
     fn handle_capture_event(&mut self, event: ICaptureEvent) {
         match event {
-            ICaptureEvent::CaptureBegin(handle) => {
+            ICaptureEvent::CaptureBegin(handle, at) => {
                 // we entered the capture zone for an incoming connection
                 // => notify it that its capture should be released
                 if let Some(incoming) = self.incoming_conn_info.get(&handle) {
-                    self.emulation.send_leave_event(incoming.addr);
+                    self.emulation.send_leave_event(incoming.addr, at);
                 }
             }
             ICaptureEvent::CaptureDisabled => {
@@ -578,7 +741,7 @@ impl Service {
     fn add_incoming(&mut self, addr: SocketAddr, pos: Position, fingerprint: String) {
         let handle = Self::ENTER_HANDLE_BEGIN + self.next_trigger_handle;
         self.next_trigger_handle += 1;
-        self.capture.create(handle, pos, CaptureType::EnterOnly);
+        self.create_capture(handle, pos, CaptureType::EnterOnly);
         self.incoming_conns.insert(addr);
         self.incoming_conn_info.insert(
             handle,
@@ -586,6 +749,8 @@ impl Service {
                 fingerprint,
                 addr,
                 pos,
+                entered: true,
+                way_back: vec![],
             },
         );
     }
@@ -597,6 +762,8 @@ impl Service {
             .find(|(_, i)| i.addr == addr)
             .map(|(_, i)| i)
             .expect("no such client");
+        incoming.entered = true;
+        incoming.way_back.clear();
         let mut changed = false;
         if incoming.fingerprint != fingerprint {
             incoming.fingerprint = fingerprint.clone();
@@ -624,7 +791,7 @@ impl Service {
             .iter()
             .find(|(_, incoming)| incoming.addr == addr)
             .map(|(k, _)| *k)?;
-        self.capture.destroy(handle);
+        self.destroy_capture(handle);
         self.incoming_conns.remove(&addr);
         self.incoming_conn_info
             .remove(&handle)
@@ -663,6 +830,7 @@ impl Service {
     fn set_client_active(&mut self, handle: ClientHandle, active: bool) {
         if active {
             self.activate_client(handle);
+            self.place_displaced();
         } else {
             self.deactivate_client(handle);
         }
@@ -671,7 +839,7 @@ impl Service {
     fn deactivate_client(&mut self, handle: ClientHandle) {
         log::debug!("deactivating client {handle}");
         if self.client_manager.deactivate_client(handle) {
-            self.capture.destroy(handle);
+            self.destroy_capture(handle);
             self.broadcast_client(handle);
             log::info!("deactivated client {handle}");
         }
@@ -683,21 +851,24 @@ impl Service {
         /* resolve dns on activate */
         self.resolve(handle);
 
-        /* deactivate potential other client at this position */
         let Some(pos) = self.client_manager.get_pos(handle) else {
             return;
         };
 
-        if let Some(other) = self.client_manager.client_at(pos) {
-            if other != handle {
-                self.deactivate_client(other);
+        /* If only whole sides lead to clients, there can be one on each of them:
+         * deactivate potential other client at this position */
+        if self.displays.is_empty() {
+            if let Some(other) = self.client_manager.client_at(pos) {
+                if other != handle {
+                    self.deactivate_client(other);
+                }
             }
         }
 
         /* activate the client */
         if self.client_manager.activate_client(handle) {
             /* notify capture and frontends */
-            self.capture.create(handle, pos, CaptureType::Default);
+            self.create_capture(handle, pos, CaptureType::Default);
             self.broadcast_client(handle);
             log::info!("activated client {handle} ({pos})");
         }
@@ -725,7 +896,7 @@ impl Service {
             .map(|(_, s)| s.active)
             .unwrap_or(false)
         {
-            self.capture.destroy(handle);
+            self.destroy_capture(handle);
         }
         self.notify_frontend(FrontendEvent::Deleted(handle));
     }
@@ -748,13 +919,58 @@ impl Service {
         self.broadcast_client(handle);
     }
 
+    /// Frontends which do not know about places choose a side. If it is another one, the
+    /// client has no place anymore, and otherwise it keeps that.
     fn update_pos(&mut self, handle: ClientHandle, pos: Position) {
+        if self.client_manager.get_pos(handle) != Some(pos) {
+            self.client_manager.set_place(handle, None);
+        }
         // update state in event input emulator & input capture
         if self.client_manager.set_pos(handle, pos) {
             self.deactivate_client(handle);
             self.activate_client(handle);
+            self.place_displaced();
         }
         self.broadcast_client(handle);
+    }
+
+    fn update_place(&mut self, handle: ClientHandle, place: Point) {
+        let clients = self.client_manager.get_client_states();
+        let put = valid_point(place)
+            .then(|| arrangement::put(&self.screens(), &clients, handle, place))
+            .flatten();
+        match put {
+            Some(Put { pos, .. }) if self.displays.is_empty() => self.update_pos(handle, pos),
+            Some(put) => self.put_client(handle, put),
+            None => self.broadcast_client(handle),
+        }
+    }
+
+    fn put_client(&mut self, handle: ClientHandle, Put { place, pos, rooms }: Put) {
+        for (other, room) in rooms {
+            if self.client_manager.set_room(other, room) && other != handle {
+                self.broadcast_client(other);
+            }
+        }
+        // The capture finds out in `arrange`. It must not be created again for this,
+        // because that would end the connection.
+        self.client_manager.set_place(handle, Some(place));
+        self.client_manager.set_pos(handle, pos);
+        self.broadcast_client(handle);
+    }
+
+    /// Clients were switched on. If another one does not fit on its side anymore, it
+    /// stays reachable where it is shown now. Without knowing our displays, there is
+    /// only one client on each side.
+    fn place_displaced(&mut self) {
+        if self.displays.is_empty() {
+            return;
+        }
+        let clients = self.client_manager.get_client_states();
+        for (handle, put) in arrangement::displaced(&self.displays, &clients) {
+            log::info!("no space for client {handle} on its side ({})", put.pos);
+            self.put_client(handle, put);
+        }
     }
 
     fn update_enter_hook(&mut self, handle: ClientHandle, enter_hook: Option<String>) {
@@ -852,6 +1068,25 @@ impl std::fmt::Display for HookKind {
 mod tests {
     use super::*;
     use scancode::Linux::{KeyA, KeyLeftCtrl};
+
+    #[test]
+    fn changes_of_peers_are_saved_rarely() {
+        let start = Instant::now();
+        let mut unsaved = Unsaved::default();
+        let mut saves = vec![];
+        for second in 0..200 {
+            let now = start + Duration::from_secs(second);
+            // it alternates for a while, and then only from time to time
+            if (10..30).contains(&second) || matches!(second, 40 | 50 | 120) {
+                unsaved.change(now);
+            }
+            if unsaved.due(now) {
+                saves.push(second);
+            }
+        }
+        assert_eq!(saves, [34, 94, 154]);
+        assert!(unsaved.changed.is_none());
+    }
 
     #[test]
     fn release_bind_needs_two_different_known_keys() {

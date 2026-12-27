@@ -487,6 +487,9 @@ pub(crate) mod tests {
                     active: true,
                     enter_hook: None,
                     leave_hook: None,
+                    place: None,
+                    displays: vec![],
+                    room: None,
                 });
                 let (rejected_tx, _rejected_rx) = channel();
                 let connection =

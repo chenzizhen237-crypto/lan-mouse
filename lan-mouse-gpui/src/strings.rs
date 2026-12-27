@@ -1,6 +1,6 @@
 //! Every text of the interface, in Chinese and English.
 
-use lan_mouse_ipc::Position;
+use lan_mouse_ipc::{Position, layout::Rect};
 
 use crate::{
     model::{CheckKind, Failure, PeerVersion, Problem, Status, Stop, Toast},
@@ -88,7 +88,12 @@ texts! {
     take_back: "拿回键鼠", "Take Back Input";
     no_release_bind: "可以随时从这里或菜单栏拿回键鼠", "Take the input back here or from the menu bar at any time";
     desk: "设备位置", "Device positions";
-    card_hint: "按住 Option 或 Alt 再按方向键可以移动", "Press Option or Alt with an arrow key to move it";
+    card_hint: "可以拖动，也可以用方向键移动", "Drag it or use the arrow keys to move it";
+    other_display: "本机的另一个屏幕", "Another display of this device";
+    arrange_hint: "把屏幕拖到和桌上一样的位置。光标只从相接的地方过去。",
+        "Drag the screens to where they are on your desk. The pointer crosses where they touch.";
+    arrange_hint_side: "把屏幕拖到和桌上一样的位置。光标从整条边都能过去。",
+        "Drag the screens to where they are on your desk. The pointer crosses at the whole side.";
 
     // details
     enabled: "启用", "Enabled";
@@ -98,6 +103,7 @@ texts! {
     bottom: "下面", "Below";
     address: "地址", "Address";
     system: "系统", "System";
+    displays: "屏幕", "Displays";
     version: "版本", "Version";
     mutual_trust: "互相信任", "Mutual trust";
     yes: "是", "Yes";
@@ -202,10 +208,14 @@ texts! {
 }
 
 impl Lang {
-    pub fn position(self) -> String {
-        match self {
-            Self::Zh => format!("在{HERE_ZH_SPACED}的"),
-            Self::En => format!("Position relative to {HERE_EN}"),
+    /// What is known about the displays of a device.
+    pub fn display_size(self, displays: &[Rect]) -> String {
+        match (self, displays) {
+            (Self::Zh, []) => "大小未知，按 16:9 显示".into(),
+            (Self::En, []) => "Size unknown, shown as 16:9".into(),
+            (_, [display]) => format!("{} × {}", display.width, display.height),
+            (Self::Zh, displays) => format!("{} 个", displays.len()),
+            (Self::En, displays) => displays.len().to_string(),
         }
     }
 

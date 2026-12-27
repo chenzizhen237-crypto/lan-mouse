@@ -161,6 +161,9 @@ fn connection(
         active: true,
         enter_hook: None,
         leave_hook: None,
+        place: None,
+        displays: vec![],
+        room: None,
     });
     let (rejected_tx, _) = channel();
     let connection = LanMouseConnection::new(cert, clients, authorize(server), rejected_tx);
@@ -171,7 +174,13 @@ fn connection(
 /// what the daemon uses to accept other devices, without emulating anything
 fn emulation(listener: LanMouseListener) -> Emulation {
     let backend = Some(input_emulation::Backend::Dummy);
-    Emulation::new(backend, listener, Arc::new(Mutex::new(None)), None)
+    Emulation::new(
+        backend,
+        listener,
+        Default::default(),
+        Arc::new(Mutex::new(None)),
+        None,
+    )
 }
 
 #[test]

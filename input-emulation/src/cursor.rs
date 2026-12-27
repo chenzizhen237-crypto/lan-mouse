@@ -150,6 +150,32 @@ impl CursorTracker {
         self.posted.iter().any(|(_, p)| p.is_near(cursor))
     }
 
+    /// Continue from this point, or the closest one on a display. Returns that point,
+    /// `None` if there is no display.
+    pub(crate) fn place(
+        &mut self,
+        point: Point,
+        now: Instant,
+        screen: &impl Screen,
+    ) -> Option<Point> {
+        self.resync();
+        self.position(now, screen);
+        if self.displays.is_empty() {
+            return None;
+        }
+        let to = self.limit(point, point);
+        self.moved_to(to, now);
+        Some(to)
+    }
+
+    fn moved_to(&mut self, to: Point, now: Instant) {
+        self.position = Some(to);
+        if self.posted.len() == MAX_POSTED {
+            self.posted.pop_front();
+        }
+        self.posted.push_back((now, to));
+    }
+
     pub(crate) fn move_by(
         &mut self,
         dx: f64,
@@ -169,11 +195,7 @@ impl CursorTracker {
                 y: from.y + dy,
             },
         );
-        self.position = Some(to);
-        if self.posted.len() == MAX_POSTED {
-            self.posted.pop_front();
-        }
-        self.posted.push_back((now, to));
+        self.moved_to(to, now);
 
         let whole = |remainder: &mut f64, delta: f64| {
             *remainder += delta;
@@ -431,6 +453,31 @@ mod tests {
         system.displays = Some(vec![single()[0], display(-800., 0., 800., 600.)]);
         system.wait(CHECK_INTERVAL);
         assert_eq!(system.move_by(-50., 0.).to, point(-50., 300.));
+    }
+
+    #[test]
+    fn placed_cursor_is_where_motion_continues() {
+        let right = display(1920., 200., 1000., 500.);
+        let mut system = System::new(point(100., 100.), vec![single()[0], right]);
+        // which takes a while to notice
+        system.latency = MS * 60;
+        system.move_by(5., 0.);
+        for (to, expected) in [
+            (point(1921., 300.), point(1921., 300.)),
+            // the displays have changed in the meantime
+            (point(5_000., 0.), point(2919., 200.)),
+        ] {
+            let screen = (&system.queries, system.cursor, &system.displays);
+            let placed = system.tracker.place(to, system.now, &screen);
+            assert_eq!(placed, Some(expected));
+            system.posted.push_back((system.now, expected));
+            let moved = system.move_by(-3., 1.);
+            assert_eq!(moved.to, point(expected.x - 3., expected.y + 1.));
+        }
+        // not without knowing where it can be
+        let screen = (&system.queries, system.cursor, &None);
+        let mut tracker = CursorTracker::default();
+        assert_eq!(tracker.place(point(1., 1.), system.now, &screen), None);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    fmt::Display,
+    fmt,
     mem::swap,
     sync::{Arc, Mutex},
     task::{Poll, ready},
@@ -41,6 +41,9 @@ mod x11;
 mod gate;
 #[cfg(any(target_os = "macos", test))]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+mod push;
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod tap_health;
 
 /// fallback input capture (does not produce events)
@@ -57,13 +60,13 @@ pub enum CaptureEvent {
     /// the backend released the capture on its own, e.g. because the release
     /// bind was pressed or the consumer was too slow
     Released,
-    /// a position was crossed which is not open, see
+    /// an edge was crossed which is not open, see
     /// [`InputCapture::set_open`]. Nothing is captured.
     Crossed,
 }
 
-impl Display for CaptureEvent {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for CaptureEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             CaptureEvent::Begin => write!(f, "begin capture"),
             CaptureEvent::Input(e) => write!(f, "{e}"),
@@ -92,8 +95,8 @@ impl Position {
     }
 }
 
-impl Display for Position {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for Position {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let pos = match self {
             Position::Left => "left",
             Position::Right => "right",
@@ -102,6 +105,54 @@ impl Display for Position {
         };
         write!(f, "{pos}")
     }
+}
+
+/// where the cursor crossed an edge
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CrossedAt {
+    /// the side of our displays
+    pub pos: Position,
+    pub x: i32,
+    pub y: i32,
+}
+
+/// Bounds of a display. The same coordinates are used for the cursor.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Display {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+}
+
+/// The displays of this device, `None` if this system does not tell. Then only whole
+/// sides can be captured.
+pub fn displays() -> Option<Vec<Display>> {
+    #[cfg(target_os = "macos")]
+    return macos::displays();
+    #[cfg(not(target_os = "macos"))]
+    None
+}
+
+/// a part of an edge on one side of our displays
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Barrier {
+    pub pos: Position,
+    /// where the edge is
+    pub at: i32,
+    /// from where to where, without the end
+    pub from: i32,
+    pub to: i32,
+}
+
+/// Where a capture begins, for backends which know the displays.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Edge {
+    pub barriers: Vec<Barrier>,
+    /// This whole side as well, except for what belongs to the barriers of others.
+    pub whole: Option<Position>,
+    /// Comes before all other captures.
+    pub first: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -119,8 +170,8 @@ pub enum Backend {
     Dummy,
 }
 
-impl Display for Backend {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for Backend {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             #[cfg(libei)]
             Backend::InputCapturePortal => write!(f, "input-capture-portal"),
@@ -146,6 +197,8 @@ pub struct InputCapture {
     position_map: HashMap<Position, Vec<CaptureHandle>>,
     /// map from id to position
     id_map: HashMap<CaptureHandle, Position>,
+    /// what [`InputCapture::arrange`] was told
+    edges: HashMap<CaptureHandle, Edge>,
     /// pending events
     pending: VecDeque<(CaptureHandle, CaptureEvent)>,
 }
@@ -165,6 +218,11 @@ impl InputCapture {
         assert!(!self.id_map.contains_key(&id));
 
         self.id_map.insert(id, pos);
+        let whole = Edge {
+            whole: Some(pos),
+            ..Default::default()
+        };
+        self.arrange(id, whole);
 
         if let Some(v) = self.position_map.get_mut(&pos) {
             v.push(id);
@@ -181,6 +239,9 @@ impl InputCapture {
             .id_map
             .remove(&id)
             .expect("no position for this handle");
+
+        self.edges.remove(&id);
+        self.capture.set_edges(&self.edges);
 
         log::debug!("destroying capture {id} @ {pos}");
         let remaining = self.position_map.get_mut(&pos).expect("id vector");
@@ -211,15 +272,39 @@ impl InputCapture {
         self.capture.renew_lease();
     }
 
-    /// Whether crossing the given position may capture input. Positions start
+    /// Change where a capture begins. Until then it is the whole side it was created
+    /// with, and backends which do not support this never use anything else.
+    pub fn arrange(&mut self, id: CaptureHandle, edge: Edge) {
+        self.edges.insert(id, edge);
+        self.capture.set_edges(&self.edges);
+    }
+
+    /// Whether crossing the edge of this capture may capture input. All start
     /// out closed, and closing one releases a capture there.
     ///
     /// Only the macOS backend supports this: it reports a
-    /// [`CaptureEvent::Crossed`] at a closed position. The others capture
+    /// [`CaptureEvent::Crossed`] for a closed one. The others capture
     /// regardless, so on [`CaptureEvent::Begin`] the consumer has to release
     /// the capture itself.
-    pub fn set_open(&mut self, pos: Position, open: bool) {
-        self.capture.set_open(pos, open);
+    pub fn set_open(&mut self, id: CaptureHandle, open: bool) {
+        self.capture.set_open(id, open);
+    }
+
+    /// Whether [`CaptureEvent::Begin`] and [`CaptureEvent::Crossed`] are only about the
+    /// capture they are returned with, not about all at its position.
+    pub fn is_exact(&self) -> bool {
+        self.capture.source().is_some()
+    }
+
+    /// Where the cursor crossed the edge, after [`CaptureEvent::Begin`] or
+    /// [`CaptureEvent::Crossed`]. `None` if the backend does not know.
+    pub fn crossed_at(&self) -> Option<CrossedAt> {
+        self.capture.crossed_at()
+    }
+
+    /// Put the cursor here, after a release. Not supported by all backends.
+    pub fn place_cursor(&mut self, x: i32, y: i32) {
+        self.capture.place_cursor(x, y);
     }
 
     /// Keys which release the capture when held together, for backends which
@@ -267,6 +352,7 @@ impl InputCapture {
         Ok(Self {
             capture,
             id_map: Default::default(),
+            edges: Default::default(),
             pending: Default::default(),
             position_map: Default::default(),
             pressed_keys: HashSet::new(),
@@ -317,6 +403,10 @@ impl Stream for InputCapture {
         // handle key presses
         if let CaptureEvent::Input(Event::Keyboard(KeyboardEvent::Key { key, state, .. })) = event {
             self.update_pressed_keys(key, state);
+        }
+
+        if let Some(id) = self.capture.source() {
+            return Poll::Ready(Some(Ok((id, event))));
         }
 
         // not tied to a client, the handle is meaningless
@@ -381,8 +471,25 @@ trait Capture: Stream<Item = Result<(Position, CaptureEvent), CaptureError>> + U
     /// see [`InputCapture::renew_lease`]
     fn renew_lease(&mut self) {}
 
+    /// see [`InputCapture::arrange`]
+    fn set_edges(&mut self, _edges: &HashMap<CaptureHandle, Edge>) {}
+
     /// see [`InputCapture::set_open`]
-    fn set_open(&mut self, _pos: Position, _open: bool) {}
+    fn set_open(&mut self, _id: CaptureHandle, _open: bool) {}
+
+    /// The capture to which the last item belongs, if the backend tells those at a
+    /// position apart.
+    fn source(&self) -> Option<CaptureHandle> {
+        None
+    }
+
+    /// see [`InputCapture::crossed_at`]
+    fn crossed_at(&self) -> Option<CrossedAt> {
+        None
+    }
+
+    /// see [`InputCapture::place_cursor`]
+    fn place_cursor(&mut self, _x: i32, _y: i32) {}
 
     /// see [`InputCapture::set_release_bind`]
     fn set_release_bind(&mut self, _keys: &[scancode::Linux]) {}

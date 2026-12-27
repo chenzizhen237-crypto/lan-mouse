@@ -1,3 +1,4 @@
+use crate::arrangement;
 use crate::client::ClientManager;
 use crate::config::local_commit;
 use crate::crypto;
@@ -371,6 +372,10 @@ impl Shared {
                         log::debug!("hello reply to {addr} failed: {e}");
                     }
                 }
+                Ok(Message::Displays(displays)) => match arrangement::from_proto(&displays) {
+                    Some(displays) => self.client_manager.set_displays(handle, displays),
+                    None => log::debug!("ignoring invalid displays of client {handle}"),
+                },
                 Ok(message) => {
                     log::trace!("{addr} <==<==<== {message:?}");
                     self.recv_tx
@@ -506,6 +511,12 @@ impl LanMouseConnection {
         }
     }
 
+    /// The certificate of the peer which a client is connected to.
+    pub(crate) fn fingerprint(&self, handle: ClientHandle) -> Option<String> {
+        let peers = self.shared.peers.borrow();
+        peers.get(&handle).map(|peer| peer.fingerprint.clone())
+    }
+
     /// What may be sent to the peer of a client.
     pub(crate) fn capabilities(&self, handle: ClientHandle) -> Capabilities {
         let peers = self.shared.peers.borrow();
@@ -558,14 +569,13 @@ impl LanMouseConnection {
             return Err(LanMouseConnectionError::Unauthorized(fingerprint));
         }
         // everything else, like releasing keys, does no harm
-        let enters = matches!(
-            message,
-            Message::Event(ProtoEvent::Enter(_))
-                | Message::Frame(Frame {
-                    event: Some(ProtoEvent::Enter(_)),
-                    ..
-                })
-        );
+        let enters = match message {
+            Message::Event(event)
+            | Message::Frame(Frame {
+                event: Some(event), ..
+            }) => event.is_enter(),
+            _ => false,
+        };
         if enters && !shared.client_manager.alive(handle) {
             return Err(LanMouseConnectionError::TargetEmulationDisabled);
         }

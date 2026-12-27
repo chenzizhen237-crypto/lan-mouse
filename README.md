@@ -449,6 +449,9 @@ systemctl --user enable --now lan-mouse.service
 To automatically load clients on startup, the file `$XDG_CONFIG_HOME/lan-mouse/config.toml` is parsed.
 `$XDG_CONFIG_HOME` defaults to `~/.config/`.
 
+Lan Mouse saves its settings to the same file. If the file could not be read at that time,
+because of a typo for instance, it is kept next to it as `config.toml.bak1`, `config.toml.bak2` and so on.
+
 To create this file you can copy the following example config:
 
 ### Example config
@@ -496,6 +499,10 @@ port = 4242
 ```
 
 Where `left` can be either `left`, `right`, `top` or `bottom`.
+
+On macOS, the displays of the other device can be dragged to where they stand next to your own ones. This is saved as
+`place` (and their sizes as `displays` and `room`), and takes precedence over `position`: the pointer then only crosses where the
+displays touch.
 
 ## Roadmap
 - [x] Graphical frontend (gtk + libadwaita)
