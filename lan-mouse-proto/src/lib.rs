@@ -1,4 +1,4 @@
-use input_event::{Event as InputEvent, KeyboardEvent, PointerEvent};
+use input_event::{Event as InputEvent, KeyboardEvent, PointerEvent, Scroll, ScrollPhase};
 use num_enum::{IntoPrimitive, TryFromPrimitive, TryFromPrimitiveError};
 use paste::paste;
 use std::{
@@ -25,6 +25,9 @@ pub enum ProtocolError {
     /// position type does not exist
     #[error("invalid event id: `{0}`")]
     InvalidPosition(#[from] TryFromPrimitiveError<Position>),
+    /// phase of a scroll gesture does not exist
+    #[error("invalid scroll phase: `{0}`")]
+    InvalidScrollPhase(#[from] TryFromPrimitiveError<ScrollPhase>),
     /// the message ends too early
     #[error("incomplete message")]
     Truncated,
@@ -126,6 +129,8 @@ pub enum EventType {
     Leave,
     Ack,
     Hello,
+    /// only for peers with [`Capabilities::SCROLL`]
+    PointerScroll,
 }
 
 impl ProtoEvent {
@@ -137,6 +142,7 @@ impl ProtoEvent {
                     PointerEvent::Button { .. } => EventType::PointerButton,
                     PointerEvent::Axis { .. } => EventType::PointerAxis,
                     PointerEvent::AxisDiscrete120 { .. } => EventType::PointerAxisValue120,
+                    PointerEvent::Scroll(_) => EventType::PointerScroll,
                 },
                 InputEvent::Keyboard(k) => match k {
                     KeyboardEvent::Key { .. } => EventType::KeyboardKey,
@@ -185,6 +191,15 @@ impl TryFrom<[u8; MAX_EVENT_SIZE]> for ProtoEvent {
                     value: decode_i32(&mut buf)?,
                 },
             ))),
+            EventType::PointerScroll => Ok(Self::Input(InputEvent::Pointer(PointerEvent::Scroll(
+                Scroll {
+                    phase: decode_u8(&mut buf)?.try_into()?,
+                    dx: finite(decode_f32(&mut buf)?)?,
+                    dy: finite(decode_f32(&mut buf)?)?,
+                    lines_x: finite(decode_f32(&mut buf)?)?,
+                    lines_y: finite(decode_f32(&mut buf)?)?,
+                },
+            )))),
             EventType::KeyboardKey => Ok(Self::Input(InputEvent::Keyboard(KeyboardEvent::Key {
                 time: decode_u32(&mut buf)?,
                 key: decode_u32(&mut buf)?,
@@ -249,6 +264,18 @@ impl From<ProtoEvent> for ([u8; MAX_EVENT_SIZE], usize) {
                             encode_u8(buf, len, axis);
                             encode_i32(buf, len, value);
                         }
+                        PointerEvent::Scroll(Scroll {
+                            phase,
+                            dx,
+                            dy,
+                            lines_x,
+                            lines_y,
+                        }) => {
+                            encode_u8(buf, len, phase.into());
+                            for value in [dx, dy, lines_x, lines_y] {
+                                encode_f32(buf, len, value);
+                            }
+                        }
                     },
                     InputEvent::Keyboard(k) => match k {
                         KeyboardEvent::Key { time, key, state } => {
@@ -287,11 +314,9 @@ impl From<ProtoEvent> for ([u8; MAX_EVENT_SIZE], usize) {
 
 /// Motion is summed up on the receiving side, so a single value which is not a
 /// number would spoil everything after it.
-fn finite(value: f64) -> Result<f64, ProtocolError> {
-    value
-        .is_finite()
-        .then_some(value)
-        .ok_or(ProtocolError::NotFinite)
+fn finite<T: Copy + Into<f64>>(value: T) -> Result<T, ProtocolError> {
+    let finite = value.into().is_finite();
+    finite.then_some(value).ok_or(ProtocolError::NotFinite)
 }
 
 macro_rules! decode_impl {
@@ -309,6 +334,7 @@ macro_rules! decode_impl {
 decode_impl!(u8);
 decode_impl!(u32);
 decode_impl!(i32);
+decode_impl!(f32);
 decode_impl!(f64);
 
 macro_rules! encode_impl {
@@ -329,6 +355,7 @@ macro_rules! encode_impl {
 encode_impl!(u8);
 encode_impl!(u32);
 encode_impl!(i32);
+encode_impl!(f32);
 encode_impl!(f64);
 
 #[cfg(test)]

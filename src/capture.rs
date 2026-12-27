@@ -10,7 +10,7 @@ use input_capture::{
     CaptureError, CaptureEvent, CaptureHandle, InputCapture, InputCaptureError, Position,
     WindowIdentifier,
 };
-use input_event::{Event, KeyboardEvent, scancode};
+use input_event::{Event, KeyboardEvent, PointerEvent, scancode};
 use lan_mouse_proto::{Capabilities, Message, ProtoEvent};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use tokio::{
@@ -201,6 +201,8 @@ struct Session {
     handle: CaptureHandle,
     connection: ConnectionId,
     outbox: Outbox,
+    /// whether the client supports [`PointerEvent::Scroll`]
+    gestures: bool,
 }
 
 /// what a client is told when the capture is released
@@ -585,6 +587,26 @@ impl CaptureTask {
         let (handle, event) = event;
         log::trace!("({handle}): {event:?}");
 
+        match event {
+            CaptureEvent::Input(Event::Pointer(PointerEvent::Scroll(scroll)))
+                if !self.session.as_ref().is_some_and(|s| s.gestures) =>
+            {
+                for axis in scroll.into_axis_events() {
+                    let event = CaptureEvent::Input(Event::Pointer(axis));
+                    self.forward(capture, handle, event).await?;
+                }
+                Ok(())
+            }
+            event => self.forward(capture, handle, event).await,
+        }
+    }
+
+    async fn forward(
+        &mut self,
+        capture: &mut InputCapture,
+        handle: CaptureHandle,
+        event: CaptureEvent,
+    ) -> Result<(), CaptureError> {
         if event == CaptureEvent::Released {
             log::info!("capture was released locally");
             return self.release_capture(capture).await;
@@ -624,10 +646,8 @@ impl CaptureTask {
 
         let opposite_pos = to_proto_pos(pos.opposite());
 
-        let sessions = self
-            .conn
-            .capabilities(handle)
-            .contains(Capabilities::SESSIONS);
+        let capabilities = self.conn.capabilities(handle);
+        let sessions = capabilities.contains(Capabilities::SESSIONS);
         let connection = self.conn.id(handle).filter(|_| sessions);
         let (now, clock) = (Instant::now(), latency::clock_micros());
         let mut entered = None;
@@ -645,6 +665,7 @@ impl CaptureTask {
                         handle,
                         connection,
                         outbox,
+                        gestures: capabilities.contains(Capabilities::SCROLL),
                     });
                     on = Some(connection);
                     Message::Frame(frame)
@@ -882,7 +903,7 @@ impl<T> Drop for DropGuard<T> {
 mod tests {
     use super::*;
     use crate::{listen::tests::received, session::Inbox};
-    use input_event::PointerEvent;
+    use input_event::{Scroll, ScrollPhase};
     use std::future::Future;
     use tokio::task::LocalSet;
     use webrtc_util::Conn;
@@ -907,6 +928,11 @@ mod tests {
 
     impl Test {
         async fn new() -> Self {
+            Self::with(Capabilities::ALL).await
+        }
+
+        /// The peer supports only this.
+        async fn with(capabilities: Capabilities) -> Self {
             let backend = Some(input_capture::Backend::Dummy);
             let window = Arc::new(Mutex::new(None));
             let mut capture = InputCapture::new(backend, window.clone())
@@ -914,7 +940,7 @@ mod tests {
                 .expect("dummy");
             let (conn, handle) = LanMouseConnection::unconnected();
             let start = Instant::now();
-            let peer = conn.replace(handle, start);
+            let peer = conn.replace_with(handle, start, capabilities);
             capture.create(handle, Position::Left).await.unwrap();
             let mut edges = Edges::default();
             edges.add(handle, Position::Left, CaptureType::Default);
@@ -1004,6 +1030,60 @@ mod tests {
             _ => None,
         });
         frames.collect()
+    }
+
+    #[test]
+    fn scrolling_depends_on_what_the_peer_supports() {
+        let scroll = |phase, dx, dy| {
+            Event::Pointer(PointerEvent::Scroll(Scroll {
+                phase,
+                dx,
+                dy,
+                lines_x: dx / 8.,
+                lines_y: dy / 8.,
+            }))
+        };
+        let axis = |axis, value| {
+            Event::Pointer(PointerEvent::Axis {
+                time: 0,
+                axis,
+                value,
+            })
+        };
+        let gesture = [
+            scroll(ScrollPhase::Began, 0., 1.),
+            scroll(ScrollPhase::Changed, -2., 3.),
+            scroll(ScrollPhase::Ended, 0., 0.),
+            scroll(ScrollPhase::MomentumBegan, 4., 0.),
+        ];
+        let before = [axis(0, 1.), axis(0, 3.), axis(1, -2.), axis(1, 4.)];
+        for (capabilities, expected) in [
+            (Capabilities::ALL, &gesture),
+            // 50073f5, 7309f51 and 40c1699
+            (Capabilities::SESSIONS, &before),
+            // v0.11.0, v0.12.0 and b2ee547
+            (Capabilities::NONE, &before),
+        ] {
+            run(async {
+                let mut test = Test::with(capabilities).await;
+                test.enter().await;
+                // as if it was acknowledged
+                test.task.state = State::Sending;
+                received(&test.peer);
+                for event in gesture {
+                    test.event(CaptureEvent::Input(event)).await;
+                }
+                let events = received(&test.peer)
+                    .into_iter()
+                    .map(|message| match message {
+                        Message::Frame(frame) if capabilities != Capabilities::NONE => frame.event,
+                        Message::Event(event) if capabilities == Capabilities::NONE => Some(event),
+                        message => panic!("{message:?}"),
+                    });
+                let expected = expected.iter().map(|&e| Some(ProtoEvent::Input(e)));
+                assert!(events.eq(expected), "{capabilities:?}");
+            });
+        }
     }
 
     fn run(test: impl Future<Output = ()>) {

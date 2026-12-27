@@ -49,10 +49,16 @@
 //! or a time limit. So a version which wants to stop using sessions has to
 //! connect again, otherwise its user captures input which has no effect.
 //!
+//! With [`Capabilities::SCROLL`], frames may contain scrolling with the phase of the
+//! gesture. Without it, only the older scroll events are sent.
+//!
 //! New kinds of events can be added to [`ProtoEvent`] and sent in frames, if
 //! there is another capability for them.
 
-use std::ops::BitAnd;
+use std::{
+    fmt::{self, Debug, Formatter},
+    ops::BitAnd,
+};
 
 use super::{EventType, MAX_EVENT_SIZE, ProtoEvent, ProtocolError, finite};
 
@@ -78,8 +84,10 @@ impl Capabilities {
     pub const NONE: Self = Self(0);
     /// [`Message::Frame`], [`Message::Received`] and [`Message::Held`]
     pub const SESSIONS: Self = Self(1 << 1);
+    /// [`PointerEvent::Scroll`](input_event::PointerEvent::Scroll) in a [`Frame`]
+    pub const SCROLL: Self = Self(1 << 2);
     /// everything this version supports
-    pub const ALL: Self = Self(Self::SESSIONS.0);
+    pub const ALL: Self = Self(Self::SESSIONS.0 | Self::SCROLL.0);
 
     pub fn contains(self, other: Self) -> bool {
         self & other == other
@@ -119,8 +127,9 @@ pub struct Frame {
     pub event: Option<ProtoEvent>,
 }
 
-/// evdev codes of keys and buttons
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// evdev codes of keys and buttons. `Debug` only tells how many there are, so
+/// that a log never contains what was typed.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct Codes {
     codes: [u16; Self::MAX],
     len: usize,
@@ -136,6 +145,12 @@ impl Codes {
 
     pub fn contains(&self, code: u32) -> bool {
         self.iter().any(|c| c == code)
+    }
+}
+
+impl Debug for Codes {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "{} held", self.len)
     }
 }
 
@@ -441,6 +456,10 @@ mod tests {
                 hello(Capabilities::SESSIONS),
                 [&old_hello[..], b"LM", &[0, 2]].concat(),
             ),
+            (
+                hello(Capabilities::ALL),
+                [&old_hello[..], b"LM", &[0, 6]].concat(),
+            ),
             (Message::Frame(frame(None)), header.clone()),
             (
                 Message::Frame(frame(Some(ProtoEvent::Enter(crate::Position::Right)))),
@@ -533,6 +552,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn typed_keys_do_not_appear_in_logs() {
+        let messages = |code: u32| {
+            let event = ProtoEvent::Input(Event::Keyboard(input_event::KeyboardEvent::Key {
+                time: 0,
+                key: code,
+                state: 1,
+            }));
+            let frame = Message::Frame(Frame {
+                session: 1,
+                number: 1,
+                sequence: 1,
+                sent: 0,
+                x: 0.,
+                y: 0.,
+                event: Some(event),
+            });
+            let held = Message::Held {
+                session: 1,
+                sequence: 1,
+                codes: [code].into_iter().collect(),
+            };
+            format!("{event} {:?} {frame:?} {held:?}", Message::from(event))
+        };
+        assert_eq!(messages(30), messages(48));
     }
 
     #[test]

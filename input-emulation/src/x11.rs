@@ -133,6 +133,8 @@ impl Emulation for X11Emulation {
                         self.emulate_scroll(axis, steps as f64);
                     }
                 }
+                // see `supports_gestures`
+                PointerEvent::Scroll(_) => {}
             },
             Event::Keyboard(KeyboardEvent::Key {
                 time: _,

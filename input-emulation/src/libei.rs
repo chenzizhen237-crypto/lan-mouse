@@ -239,6 +239,8 @@ impl Emulation for LibeiEmulation {
                         d.frame(self.conn.serial(), now);
                     }
                 }
+                // see `supports_gestures`
+                PointerEvent::Scroll(_) => {}
                 PointerEvent::Axis {
                     time: _,
                     axis,
@@ -412,7 +414,6 @@ async fn ei_event_handler(
             | DeviceCapability::Touch
             | DeviceCapability::Scroll
             | DeviceCapability::Button;
-        log::debug!("{event:?}");
         match event {
             EiEvent::Disconnected(e) => {
                 log::debug!("ei disconnected: {e:?}");
@@ -467,9 +468,8 @@ async fn ei_event_handler(
                 log::debug!("device resumed: {:?}", e.device().device_type());
                 e.device().device().start_emulating(0, 0);
             }
-            EiEvent::KeyboardModifiers(e) => {
-                log::debug!("modifiers: {e:?}");
-            }
+            // not logged, like everything about what is typed
+            EiEvent::KeyboardModifiers(_) => {}
             // only for receiver context
             // EiEvent::Frame(_) => { },
             // EiEvent::DeviceStartEmulating(_) => { },

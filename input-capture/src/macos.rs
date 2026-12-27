@@ -2,7 +2,7 @@ use super::{
     Capture, CaptureError, CaptureEvent, Position,
     error::MacosCaptureCreationError,
     gate::{
-        Consumer, Cursor, Failure, Gate, Held, POSITIONS, Producer, QUEUE_CAPACITY,
+        Consumer, Cursor, Failure, Gate, Gesture, Held, POSITIONS, Producer, QUEUE_CAPACITY, Route,
         WATCHDOG_INTERVAL_MS,
     },
     tap_health::{Health, Probe, Verdict},
@@ -28,7 +28,7 @@ use core_graphics::{
 use futures_core::Stream;
 use input_event::{
     BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, KeyboardEvent, PointerEvent,
-    scancode,
+    Scroll, ScrollPhase, scancode,
 };
 use keycode::{KeyMap, KeyMapping};
 use libc::c_void;
@@ -37,7 +37,7 @@ use std::{
     ffi::{CString, c_char},
     pin::Pin,
     sync::{
-        Arc, OnceLock,
+        Arc, Mutex, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU32, Ordering},
     },
     task::{Context, Poll, ready},
@@ -107,16 +107,43 @@ struct InputCaptureState {
     modifier_state: XMods,
     /// who saw which key go down
     held: Held,
+    /// who sees the current scroll gesture
+    gesture: Gesture,
     producer: Producer,
+}
+
+/// What was left of a gesture when the last event tap was discarded, and when that
+/// was. Momentum may still be running when there is a new one.
+static INTERRUPTED: Mutex<Option<(u64, Gesture)>> = Mutex::new(None);
+
+/// longer than momentum is expected to last
+const MAX_MOMENTUM_MS: u64 = 5_000;
+
+impl Drop for InputCaptureState {
+    fn drop(&mut self) {
+        let gesture = self.gesture.interrupted();
+        *INTERRUPTED.lock().unwrap_or_else(PoisonError::into_inner) = Some((now_ms(), gesture));
+    }
+}
+
+fn resume_gesture(interrupted: Option<(u64, Gesture)>, now: u64) -> Gesture {
+    interrupted
+        .filter(|&(at, _)| now.saturating_sub(at) < MAX_MOMENTUM_MS)
+        .map_or_else(Gesture::default, |(_, gesture)| gesture)
 }
 
 impl InputCaptureState {
     fn new(producer: Producer) -> Result<Self, MacosCaptureCreationError> {
+        let interrupted = INTERRUPTED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
         let mut res = Self {
             enter_position: None,
             bounds: Bounds::default(),
             modifier_state: Default::default(),
             held: Default::default(),
+            gesture: resume_gesture(interrupted, now_ms()),
             producer,
         };
         res.update_bounds()?;
@@ -221,7 +248,7 @@ fn get_events(
         let code = ev.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE);
         match KeyMap::from_key_mapping(KeyMapping::Mac(code as u16)) {
             Ok(k) => Ok(k.evdev as u32),
-            Err(()) => Err(CaptureError::KeyMapError(code)),
+            Err(()) => Err(CaptureError::KeyMapError),
         }
     }
 
@@ -364,23 +391,11 @@ fn get_events(
             let sign: i64 = if natural { 1 } else { -1 };
 
             if ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_IS_CONTINUOUS) != 0 {
-                let v = -sign
-                    * ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1);
-                let h = -sign
-                    * ev.get_integer_value_field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2);
-                if v != 0 {
-                    result.push(CaptureEvent::Input(Event::Pointer(PointerEvent::Axis {
-                        time: 0,
-                        axis: 0, // Vertical
-                        value: v as f64,
-                    })));
-                }
-                if h != 0 {
-                    result.push(CaptureEvent::Input(Event::Pointer(PointerEvent::Axis {
-                        time: 0,
-                        axis: 1, // Horizontal
-                        value: h as f64,
-                    })));
+                let scroll = fine_scroll(natural, |field| ev.get_double_value_field(field));
+                if let Some(scroll) = scroll {
+                    result.push(CaptureEvent::Input(Event::Pointer(PointerEvent::Scroll(
+                        scroll,
+                    ))));
                 }
             } else {
                 // line based scrolling
@@ -411,6 +426,42 @@ fn get_events(
         _ => (),
     }
     Ok(())
+}
+
+/// Scrolling with a touchpad, `None` if nothing happens. `field` returns the fields
+/// of the event.
+///
+/// The whole points are what most apps scroll by. The fixed-point fields contain
+/// lines with a fraction, even though their name does not say so.
+fn fine_scroll(natural: bool, field: impl Fn(CGEventField) -> f64) -> Option<Scroll> {
+    // CGEventTypes.h
+    const SCROLL_PHASE: CGEventField = 99;
+    const MOMENTUM_PHASE: CGEventField = 123;
+    // `CGScrollPhase` and `CGMomentumScrollPhase`
+    let phase = match (field(SCROLL_PHASE) as i64, field(MOMENTUM_PHASE) as i64) {
+        (1, _) => ScrollPhase::Began,
+        (2, _) => ScrollPhase::Changed,
+        (4, _) => ScrollPhase::Ended,
+        (8, _) => ScrollPhase::Cancelled,
+        (128, _) => ScrollPhase::MayBegin,
+        (_, 1) => ScrollPhase::MomentumBegan,
+        (_, 2) => ScrollPhase::MomentumChanged,
+        (_, 3) => ScrollPhase::MomentumEnded,
+        _ => ScrollPhase::None,
+    };
+    let delta = |axis| {
+        let value = field(axis) as f32;
+        // adding zero turns -0 into 0
+        if natural { -value + 0. } else { value }
+    };
+    let scroll = Scroll {
+        phase,
+        dx: delta(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2),
+        dy: delta(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1),
+        lines_x: delta(EventField::SCROLL_WHEEL_EVENT_FIXED_POINT_DELTA_AXIS_2),
+        lines_y: delta(EventField::SCROLL_WHEEL_EVENT_FIXED_POINT_DELTA_AXIS_1),
+    };
+    (scroll != Scroll::default()).then_some(scroll)
 }
 
 /// Whether a modifier key is down. The usual flags only tell that one of the two
@@ -454,6 +505,7 @@ fn handle_tap_event(
         log::error!("CGEventTap disabled ({event_type:?}), releasing capture");
         // events were and will be missed, what is held is unknown now
         state.held = Default::default();
+        state.gesture = state.gesture.interrupted();
         gate.fail(Failure::TapDisabled);
         return CallbackResult::Keep;
     }
@@ -497,6 +549,15 @@ fn handle_tap_event(
 
     // whether the local system must not see this event
     let mut withhold = capturing;
+    if let [CaptureEvent::Input(Event::Pointer(PointerEvent::Scroll(scroll)))] = &mut events[..] {
+        let capture = session.map(|(generation, _)| generation);
+        let route = state.gesture.route(scroll.phase, capture);
+        withhold = route != Route::Local;
+        match route {
+            Route::Peer(phase) => scroll.phase = phase,
+            Route::Local | Route::Nowhere => events.clear(),
+        }
+    }
     for event in &events {
         let (code, pressed) = match *event {
             // caps lock reports its lock state, not whether it is held
@@ -974,6 +1035,152 @@ bitflags! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core_graphics::event::ScrollEventUnit;
+
+    struct NoCursor;
+
+    impl Cursor for NoCursor {
+        fn hide(&self) {}
+        fn show(&self) {}
+    }
+
+    /// Calls the callback with events which only exist in memory. There is no tap, so
+    /// nothing is captured.
+    #[test]
+    fn scroll_events_go_where_their_gesture_began() {
+        const LOCAL: bool = false;
+        const CAPTURED: bool = true;
+        let gate = Gate::new(Box::new(NoCursor));
+        // a slow test must not release the capture
+        gate.renew(now_ms() + 60_000);
+        gate.set_open(Position::Left, true);
+        let (tx, rx) = mpsc::channel(QUEUE_CAPACITY);
+        let mut consumer = Consumer::new(rx);
+        let mut state = InputCaptureState {
+            enter_position: None,
+            bounds: Bounds::default(),
+            modifier_state: Default::default(),
+            held: Default::default(),
+            gesture: Default::default(),
+            producer: Producer::new(tx),
+        };
+        // phase of the fingers and of the momentum, whether there is a capture,
+        // whether the local system sees it, and what the peer gets
+        for (phase, momentum, capture, keep, sent) in [
+            (1, 0, LOCAL, true, None),
+            (2, 0, CAPTURED, false, None),
+            (4, 0, CAPTURED, true, None),
+            (1, 0, CAPTURED, false, Some(ScrollPhase::Began)),
+            (4, 0, CAPTURED, false, Some(ScrollPhase::Ended)),
+            (0, 1, CAPTURED, false, Some(ScrollPhase::MomentumBegan)),
+            (0, 2, LOCAL, false, None),
+            (0, 3, LOCAL, false, None),
+            // without a beginning
+            (2, 0, LOCAL, true, None),
+            (2, 0, CAPTURED, false, Some(ScrollPhase::None)),
+            // still going on when the tap is disabled
+            (1, 0, CAPTURED, false, Some(ScrollPhase::Began)),
+        ] {
+            match capture {
+                CAPTURED if gate.session().is_none() => {
+                    gate.grab(Position::Left, now_ms()).expect("grab");
+                }
+                LOCAL => {
+                    gate.release();
+                }
+                _ => {}
+            }
+            let source = CGEventSource::new(CGEventSourceStateID::Private).expect("event source");
+            let event = CGEvent::new_scroll_event(source, ScrollEventUnit::PIXEL, 1, 5, 0, 0)
+                .expect("scroll event");
+            event.set_integer_value_field(99, phase);
+            event.set_integer_value_field(123, momentum);
+            let result = handle_tap_event(&gate, &mut state, CGEventType::ScrollWheel, &event);
+            let step = (phase, momentum, capture);
+            assert_eq!(matches!(result, CallbackResult::Keep), keep, "{step:?}");
+
+            let mut received = vec![];
+            let mut cx = Context::from_waker(std::task::Waker::noop());
+            while let Poll::Ready(Some(Ok((_, event)))) = gate.poll(&mut cx, &mut consumer) {
+                if let CaptureEvent::Input(Event::Pointer(PointerEvent::Scroll(scroll))) = event {
+                    received.push(scroll.phase);
+                }
+            }
+            assert_eq!(received, Vec::from_iter(sent), "{step:?}");
+        }
+
+        // the next tap takes over what is left. Nothing else in the tests has a state.
+        let disabled =
+            CGEvent::new(CGEventSource::new(CGEventSourceStateID::Private).expect("event source"))
+                .expect("event");
+        handle_tap_event(
+            &gate,
+            &mut state,
+            CGEventType::TapDisabledByTimeout,
+            &disabled,
+        );
+        drop(state);
+        let interrupted = *INTERRUPTED.lock().unwrap();
+        let (at, _) = interrupted.expect("gesture");
+        for (ms, route) in [
+            (500, Route::Nowhere),
+            // it cannot be the same gesture anymore
+            (MAX_MOMENTUM_MS, Route::Local),
+        ] {
+            let mut gesture = resume_gesture(interrupted, at + ms);
+            assert_eq!(gesture.route(ScrollPhase::Changed, None), route);
+        }
+    }
+
+    #[test]
+    fn scrolling_keeps_its_fractions_and_phases() {
+        // what the fields of a CGEvent return
+        let event = |phase: f64, momentum: f64| {
+            move |field: CGEventField| match field {
+                93 => -1.0 / 65536.0,
+                94 => 0.25,
+                96 => -7.,
+                97 => 3.,
+                99 => phase,
+                123 => momentum,
+                _ => panic!("{field}"),
+            }
+        };
+        let scroll = |phase, sign: f32| Scroll {
+            phase,
+            dx: 3. * sign,
+            dy: -7. * sign,
+            lines_x: 0.25 * sign,
+            lines_y: -sign / 65536.0,
+        };
+        for (cg_phase, cg_momentum, phase) in [
+            (0., 0., ScrollPhase::None),
+            (128., 0., ScrollPhase::MayBegin),
+            (1., 0., ScrollPhase::Began),
+            (2., 0., ScrollPhase::Changed),
+            (4., 0., ScrollPhase::Ended),
+            (8., 0., ScrollPhase::Cancelled),
+            (0., 1., ScrollPhase::MomentumBegan),
+            (0., 2., ScrollPhase::MomentumChanged),
+            (0., 3., ScrollPhase::MomentumEnded),
+        ] {
+            let event = event(cg_phase, cg_momentum);
+            assert_eq!(fine_scroll(false, event), Some(scroll(phase, 1.)));
+            // the system has inverted it, which is not what the fingers did
+            assert_eq!(fine_scroll(true, event), Some(scroll(phase, -1.)));
+        }
+    }
+
+    #[test]
+    fn end_of_a_gesture_has_no_distance() {
+        let event = |phase| move |field| if field == 99 { phase } else { 0. };
+        assert_eq!(fine_scroll(true, event(0.)), None);
+        let end = Scroll {
+            phase: ScrollPhase::Ended,
+            ..Default::default()
+        };
+        assert_eq!(fine_scroll(true, event(4.)), Some(end));
+    }
 
     #[test]
     fn both_modifier_keys_of_a_kind_are_told_apart() {
